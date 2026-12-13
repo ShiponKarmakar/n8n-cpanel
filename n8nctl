@@ -1,0 +1,2556 @@
+#!/usr/bin/env bash
+# -----------------------------------------------------------------------------
+#  n8nctl — install and operate n8n on cPanel / shared Linux hosting, no root.
+#
+#  One command installs n8n behind your domain with HTTPS, a watchdog,
+#  scheduled backups and safe (auto-rollback) updates. Everything lives in
+#  ~/n8n-stack and runs as your own cPanel user.
+#
+#  Project : https://github.com/ShiponKarmakar/n8n-cpanel
+#  License : MIT
+# -----------------------------------------------------------------------------
+set -o errexit -o nounset -o pipefail
+shopt -s nullglob
+umask 022
+
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); then
+  echo "n8nctl needs bash 4.2 or newer" >&2
+  exit 1
+fi
+
+N8NCTL_VERSION="0.1.0"
+N8NCTL_REPO="${N8NCTL_REPO:-ShiponKarmakar/n8n-cpanel}"
+N8NCTL_HOME="${N8NCTL_HOME:-$HOME/n8n-stack}"
+GH_DL="${N8NCTL_DOWNLOAD_BASE:-https://github.com/$N8NCTL_REPO/releases/download}"
+NODEJS_DIST="${N8NCTL_NODEJS_DIST:-https://nodejs.org/dist}"
+NPM_REGISTRY="${N8NCTL_NPM_REGISTRY:-https://registry.npmjs.org}"
+
+BIN_DIR="$N8NCTL_HOME/bin"
+SELF_BIN="$BIN_DIR/n8nctl"
+RELEASES_DIR="$N8NCTL_HOME/releases"
+RUNTIME_DIR="$N8NCTL_HOME/runtime"
+INSTANCES_DIR="$N8NCTL_HOME/instances"
+CACHE_DIR="$N8NCTL_HOME/cache"
+TMP_DIR="$N8NCTL_HOME/tmp"
+LOG_DIR="$N8NCTL_HOME/logs"
+RUN_DIR="$N8NCTL_HOME/run"
+CRON_TAG="# n8nctl watchdog"
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "${BASH_SOURCE[0]:-$0}")"
+
+# global flags
+INSTANCE=""
+ASSUME_YES=0
+QUIET=0
+JSON=0
+FORCE_NODE=""
+NODE_EXE=""
+LOCK_HELD=0
+
+# =============================================================================
+#  Output helpers (human messages go to stderr, data goes to stdout)
+# =============================================================================
+setup_colors() {
+  if [[ -t 2 && -z ${NO_COLOR:-} ]]; then
+    C_RESET=$'\e[0m' C_DIM=$'\e[2m' C_BOLD=$'\e[1m' C_RED=$'\e[31m'
+    C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_BLUE=$'\e[34m' C_CYAN=$'\e[36m'
+  else
+    C_RESET="" C_DIM="" C_BOLD="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+  fi
+}
+setup_colors
+
+info() { ((QUIET)) || printf '%s•%s %s\n' "$C_BLUE" "$C_RESET" "$*" >&2; }
+ok()   { ((QUIET)) || printf '%s✔%s %s\n' "$C_GREEN" "$C_RESET" "$*" >&2; }
+warn() { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err() {
+  DIED=1
+  printf '%s✖%s %s\n' "$C_RED" "$C_RESET" "$*" >&2
+  # a message printed inside $(…) or (…) cannot set DIED in the parent: leave a marker
+  if [[ $BASHPID != "$$" ]]; then { mkdir -p "$RUN_DIR" && : >"$RUN_DIR/.died.$$"; } 2>/dev/null || true; fi
+}
+die()  { err "$*"; exit 1; }
+step() { ((QUIET)) || printf '\n%s==>%s %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$*" "$C_RESET" >&2; }
+
+log_event() {
+  mkdir -p "$LOG_DIR" 2>/dev/null || return 0
+  printf '%s [%s] %s\n' "$(date '+%F %T')" "${INSTANCE:-global}" "$*" >>"$LOG_DIR/n8nctl.log" 2>/dev/null || true
+}
+
+TTY_OK=0
+if [[ -e /dev/tty ]] && (: </dev/tty) 2>/dev/null; then TTY_OK=1; fi
+
+# ask VAR "question" "default"  — reads from the terminal even under `curl | bash`
+ask() {
+  local __var=$1 __q=$2 __def=${3:-} __ans=""
+  if ((ASSUME_YES || !TTY_OK)); then printf -v "$__var" '%s' "$__def"; return 0; fi
+  printf '%s?%s %s%s: ' "$C_CYAN" "$C_RESET" "$__q" "${__def:+ [$__def]}" >/dev/tty
+  IFS= read -r __ans </dev/tty || __ans=""
+  printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+
+confirm() {
+  local a=""
+  ((ASSUME_YES)) && return 0
+  ((TTY_OK)) || return 1
+  printf '%s?%s %s [y/N]: ' "$C_CYAN" "$C_RESET" "$1" >/dev/tty
+  IFS= read -r a </dev/tty || a=""
+  [[ $a =~ ^[Yy] ]]
+}
+
+# =============================================================================
+#  Small utilities
+# =============================================================================
+have() { command -v "$1" >/dev/null 2>&1; }
+now() { date +%s; }
+
+rand_hex() {
+  if have openssl; then openssl rand -hex "${1:-32}"
+  else od -An -tx1 -N"${1:-32}" /dev/urandom | tr -d ' \n'; fi
+}
+
+rand_alnum() {
+  local s=""
+  s=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c "${1:-24}") || true
+  printf '%s' "$s"
+}
+
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+
+fetch() { curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 "$1"; }
+
+download() {
+  local -a opts=(-fL --retry 3 --retry-delay 3 --connect-timeout 20 -o "$2")
+  if [[ -t 2 ]] && ((!QUIET)); then opts+=(--progress-bar); else opts+=(-sS); fi
+  curl "${opts[@]}" "$1"
+}
+
+# json_get KEY  — value of KEY from single-line JSON on stdin (no jq needed; use for unique keys)
+json_get() {
+  sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\{0,1\}\([^",}]*\)"\{0,1\}.*/\1/p' | head -n1
+}
+
+# node_json EXPR — evaluate EXPR against JSON on stdin (`j` is the parsed value)
+node_json() {
+  [[ -n $NODE_EXE ]] || die "internal: Node.js not resolved yet"
+  "$NODE_EXE" -e '
+    let d = ""; process.stdin.on("data", c => d += c).on("end", () => {
+      let j; try { j = JSON.parse(d) } catch (e) { process.exit(3) }
+      const r = (new Function("j", "return (" + process.argv[1] + ")"))(j);
+      if (r === undefined || r === null) process.exit(4);
+      console.log(Array.isArray(r) ? r.join("\n") : String(r));
+    })' "$1"
+}
+
+# ver_ge A B — true when version A >= B
+ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]; }
+
+human_age() {
+  local s=$1
+  if ((s < 90)); then echo "${s}s"
+  elif ((s < 5400)); then echo "$((s / 60))m"
+  elif ((s < 172800)); then echo "$((s / 3600))h $(((s % 3600) / 60))m"
+  else echo "$((s / 86400))d $(((s % 86400) / 3600))h"; fi
+}
+
+human_mb() { awk -v b="${1:-0}" 'BEGIN{ printf "%.0f MB", b/1048576 }'; }
+dir_mb() { [[ -e $1 ]] && du -sm "$1" 2>/dev/null | awk '{print $1}' || echo 0; }
+
+jstr() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+
+glibc_version() {
+  local v=""
+  v=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}') || true
+  [[ -n $v ]] || v=$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$') || true
+  echo "${v:-0}"
+}
+
+node_arch() {
+  case $(uname -m) in
+    x86_64 | amd64) echo x64 ;;
+    aarch64 | arm64) echo arm64 ;;
+    *) echo unsupported ;;
+  esac
+}
+
+detect_timezone() {
+  local tz=""
+  if [[ -L /etc/localtime ]]; then tz=$(readlink /etc/localtime | sed 's#.*/zoneinfo/##'); fi
+  [[ -z $tz && -r /etc/timezone ]] && tz=$(head -n1 /etc/timezone)
+  echo "${tz:-UTC}"
+}
+
+take_lock() {
+  ((LOCK_HELD)) && return 0
+  mkdir -p "$RUN_DIR"
+  exec 9>"$RUN_DIR/n8nctl.lock"
+  if have flock; then
+    flock -w "${1:-600}" 9 || die "another n8nctl operation is still running"
+  fi
+  LOCK_HELD=1
+}
+
+DIED=0
+ERR_LINE=""
+on_exit() {
+  local code=$?
+  [[ $BASHPID == "$$" ]] || return 0
+  if [[ -e $RUN_DIR/.died.$$ ]]; then DIED=1; rm -f "$RUN_DIR/.died.$$"; fi
+  if ((code != 0 && code != 130 && code != 143 && !DIED)); then
+    printf '%s✖%s n8nctl stopped unexpectedly (exit %s%s). Log: %s\n' "$C_RED" "$C_RESET" "$code" "${ERR_LINE:+, line $ERR_LINE}" "$LOG_DIR/n8nctl.log" >&2
+    log_event "stopped unexpectedly (exit $code, line ${ERR_LINE:-?})"
+  fi
+}
+set -o errtrace
+trap 'ERR_LINE=$LINENO' ERR
+trap on_exit EXIT
+
+# =============================================================================
+#  Instance configuration
+# =============================================================================
+CONF_KEYS=(NAME DOMAIN DOCROOT PROXY PORT BROKER_PORT VERSION PREV_VERSION CHANNEL METHOD NODE
+  DB DB_HOST DB_PORT DB_NAME DB_USER DB_PASS DB_MANAGED
+  MEMORY_MB CONCURRENCY TIMEZONE PROFILE PRUNE_HOURS
+  AUTOSTART HEALTH_RESTART BACKUP_SCHEDULE BACKUP_KEEP BACKUP_BINARY LAST_BACKUP
+  LOG_MAX_MB LOG_KEEP ENCRYPTION_KEY CREATED_AT)
+
+conf_defaults() {
+  NAME=default DOMAIN="" DOCROOT="" PROXY=htaccess PORT="" BROKER_PORT=""
+  VERSION="" PREV_VERSION="" CHANNEL=stable METHOD=auto NODE=auto
+  DB=sqlite DB_HOST="" DB_PORT=5432 DB_NAME="" DB_USER="" DB_PASS="" DB_MANAGED=no
+  MEMORY_MB=512 CONCURRENCY=5 TIMEZONE="" PROFILE=standard PRUNE_HOURS=168
+  AUTOSTART=yes HEALTH_RESTART=yes BACKUP_SCHEDULE=daily BACKUP_KEEP=7 BACKUP_BINARY=yes LAST_BACKUP=0
+  LOG_MAX_MB=20 LOG_KEEP=5 ENCRYPTION_KEY="" CREATED_AT=""
+}
+
+set_instance() {
+  INSTANCE=$1
+  I_DIR="$INSTANCES_DIR/$1"
+  I_CONF="$I_DIR/instance.conf"
+}
+
+load_conf() {
+  conf_defaults
+  [[ -f $I_CONF ]] || die "instance '$INSTANCE' is not installed"
+  # shellcheck source=/dev/null
+  . "$I_CONF"
+}
+
+save_conf() {
+  local k tmp="$I_CONF.tmp"
+  {
+    echo "# n8nctl instance settings. Change them with: n8nctl config set <key>=<value>"
+    for k in "${CONF_KEYS[@]}"; do printf '%s=%q\n' "$k" "${!k-}"; done
+  } >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$I_CONF"
+}
+
+list_instances() {
+  local f
+  for f in "$INSTANCES_DIR"/*/instance.conf; do f=${f%/instance.conf}; echo "${f##*/}"; done
+}
+
+select_instance() {
+  local want=${INSTANCE:-${N8NCTL_INSTANCE:-}} list=()
+  if [[ -z $want ]]; then
+    mapfile -t list < <(list_instances)
+    case ${#list[@]} in
+      0) die "n8n is not installed yet. Start with: n8nctl install --domain n8n.example.com" ;;
+      1) want=${list[0]} ;;
+      *) if [[ -d $INSTANCES_DIR/default ]]; then want=default
+         else die "several instances (${list[*]}) — choose one with -i NAME"; fi ;;
+    esac
+  fi
+  set_instance "$want"
+  load_conf
+  NODE_EXE=$(node_for_instance 2>/dev/null) || NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+}
+
+# =============================================================================
+#  Node.js runtime
+# =============================================================================
+node_major_of() { "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null; }
+node_version_of() { "$1" -p 'process.versions.node' 2>/dev/null || echo "?"; }
+
+node_candidates() {
+  {
+    local p
+    for p in /opt/alt/alt-nodejs*/root/usr/bin/node /opt/cpanel/ea-nodejs*/bin/node \
+      "$RUNTIME_DIR"/node-v*/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
+      [[ -x $p ]] && printf '%s\n' "$p"
+    done
+    command -v node 2>/dev/null || true
+  } | awk 'NF && !seen[$0]++'
+}
+
+# find_node MIN MAX — newest Node.js on this server whose major is within MIN..MAX
+find_node() {
+  local min=$1 max=$2 p m best="" bestm=0
+  if [[ -n $FORCE_NODE ]]; then
+    m=$(node_major_of "$FORCE_NODE") || die "cannot run $FORCE_NODE"
+    ((m >= min && m <= max)) || die "$FORCE_NODE is Node.js $m but $min–$max is required"
+    echo "$FORCE_NODE"
+    return 0
+  fi
+  while IFS= read -r p; do
+    m=$(node_major_of "$p") || continue
+    [[ $m =~ ^[0-9]+$ ]] || continue
+    if ((m >= min && m <= max && m > bestm)); then best=$p bestm=$m; fi
+  done < <(node_candidates)
+  [[ -n $best ]] || return 1
+  echo "$best"
+}
+
+# download_node MAJOR — official Node.js build into ~/n8n-stack/runtime, checksum verified
+download_node() {
+  local major=$1 arch base sums file ver dest tmp expected
+  arch=$(node_arch)
+  [[ $arch != unsupported ]] || die "unsupported CPU architecture: $(uname -m)"
+  ver_ge "$(glibc_version)" 2.28 || die "this server's glibc $(glibc_version) is too old for Node.js $major (needs 2.28+)"
+  base="$NODEJS_DIST/latest-v${major}.x"
+  sums=$(fetch "$base/SHASUMS256.txt") || die "cannot reach $base"
+  file=$(grep -oE "node-v[0-9.]+-linux-${arch}\.tar\.gz$" <<<"$sums" | head -n1) || true
+  [[ -n $file ]] || die "no Node.js $major build for linux-$arch"
+  ver=${file#node-}
+  ver=${ver%-linux-*}
+  dest="$RUNTIME_DIR/node-$ver"
+  if [[ -x $dest/bin/node ]]; then echo "$dest/bin/node"; return 0; fi
+  info "Downloading Node.js $ver (official build)"
+  mkdir -p "$RUNTIME_DIR" "$TMP_DIR"
+  tmp="$TMP_DIR/$file"
+  download "$base/$file" "$tmp" || die "Node.js download failed"
+  expected=$(awk -v f="$file" '$2 == f {print $1}' <<<"$sums")
+  [[ $(sha256_of "$tmp") == "$expected" ]] || { rm -f "$tmp"; die "Node.js checksum mismatch"; }
+  rm -rf "$dest.partial"
+  mkdir -p "$dest.partial"
+  tar -xzf "$tmp" -C "$dest.partial" --strip-components=1
+  rm -f "$tmp"
+  mv "$dest.partial" "$dest"
+  ok "Node.js $ver installed in $dest"
+  echo "$dest/bin/node"
+}
+
+# ensure_node MIN MAX — a usable node path (downloads one when the server has none)
+ensure_node() {
+  local min=$1 max=$2 n lts
+  if n=$(find_node "$min" "$max"); then
+    info "Using Node.js $(node_version_of "$n") ($n)"
+    echo "$n"
+    return 0
+  fi
+  lts=$max
+  ((lts % 2 == 0)) || lts=$((lts - 1))
+  ((lts >= min)) || lts=$max
+  info "No Node.js $min–$max on this server, fetching Node.js $lts"
+  download_node "$lts"
+}
+
+node_for_release() { local f="$RELEASES_DIR/$1/.node_bin"; [[ -s $f ]] && cat "$f"; }
+
+node_for_instance() {
+  local n=""
+  if [[ $NODE != auto ]]; then n=$NODE; else n=$(node_for_release "$VERSION") || true; fi
+  [[ -n $n && -x $n ]] || { err "Node.js for n8n $VERSION not found (${n:-none}). Run: n8nctl repair"; return 1; }
+  echo "$n"
+}
+
+# =============================================================================
+#  n8n releases (prebuilt bundle or npm)
+# =============================================================================
+npm_dist_tag() {
+  local tag=$1
+  case $tag in stable) tag=latest ;; beta) tag=next ;; esac
+  fetch "$NPM_REGISTRY/-/package/n8n/dist-tags" 2>/dev/null | json_get "$tag"
+}
+
+npm_engine_range() {
+  { fetch "$NPM_REGISTRY/n8n/$1" 2>/dev/null | grep -o '"engines":{[^}]*}' | head -n1 | json_get node; } || true
+}
+
+# engine_bounds ">=20.19 <= 24.x" → "20 24"
+engine_bounds() {
+  local r=$1 min="" max=""
+  min=$(grep -oE '>=? *v?[0-9]+' <<<"$r" | grep -oE '[0-9]+' | head -n1) || true
+  max=$(grep -oE '<=? *v?[0-9]+' <<<"$r" | head -n1) || true
+  if [[ $max == "<="* ]]; then max=${max//[!0-9]/}
+  elif [[ -n $max ]]; then max=$((${max//[!0-9]/} - 1)); fi
+  echo "${min:-20} ${max:-24}"
+}
+
+# Sets T_VERSION T_METHOD T_NODE_MAJOR T_URL T_SHA T_SIZE
+resolve_target() {
+  local want=$1 method=$2 channel=$3
+  T_VERSION="" T_METHOD="" T_NODE_MAJOR="" T_URL="" T_SHA="" T_SIZE=0
+  if [[ -z $want || $want == latest || $want == stable || $want == beta ]]; then
+    [[ $want == beta ]] && channel=beta
+    want=""
+    if [[ $method != npm ]]; then
+      want=$( { fetch "$GH_DL/channels/$channel.json" 2>/dev/null | json_get version; } || true)
+    fi
+    if [[ -z $want ]]; then
+      [[ $method == bundle ]] && die "no prebuilt bundle is published for the '$channel' channel"
+      want=$(npm_dist_tag "$channel") || true
+      [[ -n $want ]] || die "cannot resolve the '$channel' n8n version (no internet access?)"
+    fi
+  fi
+  [[ $want =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.]+)?$ ]] || die "invalid n8n version: $want"
+  T_VERSION=$want
+  if [[ $method != npm && $(node_arch) == x64 ]] && pick_bundle "$want"; then
+    T_METHOD=bundle
+    return 0
+  fi
+  [[ $method == bundle ]] && die "no prebuilt bundle for n8n $want on $(node_arch) — use --method npm"
+  T_METHOD=npm
+}
+
+pick_bundle() {
+  local ver=$1 variants m chosen="" manifest
+  variants=$(fetch "$GH_DL/n8n-$ver/variants.txt" 2>/dev/null) || return 1
+  local file first=""
+  for m in $variants; do
+    [[ $m =~ ^[0-9]{1,3}$ ]] || continue
+    [[ -n $first ]] || first=$m
+    if find_node "$m" "$m" >/dev/null 2>&1; then chosen=$m; break; fi
+  done
+  chosen=${chosen:-$first}
+  [[ -n $chosen ]] || return 1
+  manifest=$(fetch "$GH_DL/n8n-$ver/manifest-node$chosen.json" 2>/dev/null) || return 1
+  file=$(json_get file <<<"$manifest")
+  T_SHA=$(json_get sha256 <<<"$manifest")
+  T_SIZE=$(json_get size <<<"$manifest")
+  [[ $file =~ ^[A-Za-z0-9._-]+\.tar\.gz$ && $T_SHA =~ ^[0-9a-f]{64}$ ]] || return 1
+  [[ $T_SIZE =~ ^[0-9]+$ ]] || T_SIZE=0
+  T_NODE_MAJOR=$chosen
+  T_URL="$GH_DL/n8n-$ver/$file"
+}
+
+cpanel_quota() {
+  # prints "free_mb free_inodes" ("-" means unlimited/unknown)
+  local js used limit iused ilimit fm="-" fino="-"
+  if have uapi && js=$(uapi --output=json Quota get_quota_info 2>/dev/null); then
+    used=$(json_get megabytes_used <<<"$js")
+    limit=$(json_get megabyte_limit <<<"$js")
+    iused=$(json_get inodes_used <<<"$js")
+    ilimit=$(json_get inode_limit <<<"$js")
+    [[ $limit =~ ^[0-9.]+$ && $used =~ ^[0-9.]+$ ]] && awk -v l="$limit" 'BEGIN{exit !(l>0)}' &&
+      fm=$(awk -v l="$limit" -v u="$used" 'BEGIN{printf "%d", l-u}')
+    [[ $ilimit =~ ^[0-9]+$ && $iused =~ ^[0-9]+$ ]] && ((ilimit > 0)) && fino=$((ilimit - iused))
+  fi
+  echo "$fm $fino"
+}
+
+space_check() {
+  local need_mb=$1 need_inodes=${2:-250000} avail fm fino
+  mkdir -p "$N8NCTL_HOME"
+  avail=$(df -Pm "$N8NCTL_HOME" 2>/dev/null | awk 'NR==2{print $4}') || true
+  if [[ $avail =~ ^[0-9]+$ ]] && ((avail < need_mb)); then
+    die "not enough disk space: $avail MB free, about $need_mb MB needed"
+  fi
+  read -r fm fino <<<"$(cpanel_quota)"
+  if [[ $fm != - ]] && ((fm < need_mb)); then
+    die "cPanel disk quota too small: $fm MB left, about $need_mb MB needed"
+  fi
+  if [[ $fino != - ]] && ((fino < need_inodes)); then
+    die "cPanel inode (file count) quota too small: $fino left, about $need_inodes needed"
+  fi
+  return 0
+}
+
+# install_release — uses T_*; sets REL_NODE. Releases are shared by all instances.
+install_release() {
+  local ver=$T_VERSION dir="$RELEASES_DIR/$T_VERSION" node="" tgz range min max npm log
+  if [[ -f $dir/.complete ]]; then
+    node=$(node_for_release "$ver") || true
+    if [[ -n $node && -x $node ]]; then
+      ok "n8n $ver is already downloaded"
+      REL_NODE=$node
+      return 0
+    fi
+  fi
+  mkdir -p "$RELEASES_DIR" "$TMP_DIR" "$LOG_DIR"
+  rm -rf "$dir" "$dir.partial"
+
+  if [[ $T_METHOD == bundle ]]; then
+    node=$(ensure_node "$T_NODE_MAJOR" "$T_NODE_MAJOR")
+    space_check 2500
+    tgz="$TMP_DIR/n8n-$ver.tar.gz"
+    info "Downloading n8n $ver prebuilt bundle ($(human_mb "$T_SIZE"))"
+    download "$T_URL" "$tgz" || die "download failed: $T_URL"
+    info "Verifying checksum"
+    [[ $(sha256_of "$tgz") == "$T_SHA" ]] || { rm -f "$tgz"; die "checksum mismatch for $T_URL"; }
+    info "Unpacking"
+    mkdir -p "$dir.partial"
+    tar -xzf "$tgz" -C "$dir.partial" || { rm -rf "$dir.partial" "$tgz"; die "unpacking failed (disk quota?)"; }
+    rm -f "$tgz"
+  else
+    range=$(npm_engine_range "$ver")
+    read -r min max <<<"$(engine_bounds "$range")"
+    node=$(ensure_node "$min" "$max")
+    npm="${node%/*}/npm"
+    [[ -x $npm ]] || die "npm not found next to $node"
+    space_check 3000 300000
+    log="$LOG_DIR/npm-install-$ver.log"
+    info "Installing n8n $ver with npm — this takes 5–15 minutes on shared hosting"
+    mkdir -p "$dir.partial" "$CACHE_DIR/npm"
+    printf '{"name":"n8n-release","private":true}\n' >"$dir.partial/package.json"
+    if ! (cd "$dir.partial" && PATH="${node%/*}:$PATH" npm_config_cache="$CACHE_DIR/npm" \
+      NODE_OPTIONS=--max-old-space-size=1536 \
+      "$npm" install "n8n@$ver" --omit=dev --no-audit --no-fund --loglevel=error --maxsockets=4 >"$log" 2>&1); then
+      tail -n 25 "$log" >&2 || true
+      rm -rf "$dir.partial"
+      die "npm install failed — full log: $log"
+    fi
+    rm -rf "$CACHE_DIR/npm/_cacache" 2>/dev/null || true
+  fi
+
+  [[ -f $dir.partial/node_modules/n8n/bin/n8n ]] || { rm -rf "$dir.partial"; die "the n8n $ver release is incomplete"; }
+  printf '%s\n' "$node" >"$dir.partial/.node_bin"
+  printf '%s\n' "$T_METHOD" >"$dir.partial/.method"
+  now >"$dir.partial/.complete"
+  mv "$dir.partial" "$dir"
+  REL_NODE=$node
+  ok "n8n $ver is ready (Node.js $(node_version_of "$node"), $T_METHOD)"
+}
+
+link_release() { ln -sfn "$RELEASES_DIR/$1" "$I_DIR/current"; }
+
+releases_in_use() {
+  local f
+  for f in "$INSTANCES_DIR"/*/instance.conf; do
+    # shellcheck source=/dev/null
+    (conf_defaults; . "$f"; echo "$VERSION"; [[ -n $PREV_VERSION ]] && echo "$PREV_VERSION"; true)
+  done | awk 'NF' | sort -u
+}
+
+prune_releases() {
+  local d v used n removed=0
+  used=$(releases_in_use)
+  for d in "$RELEASES_DIR"/*/; do
+    d=${d%/}
+    v=${d##*/}
+    grep -qxF "$v" <<<"$used" && continue
+    rm -rf "$d"
+    removed=$((removed + 1))
+    info "Removed unused n8n release $v"
+  done
+  # downloaded Node.js runtimes no release points at any more
+  for d in "$RUNTIME_DIR"/node-v*/; do
+    d=${d%/}
+    n=0
+    for v in "$RELEASES_DIR"/*/.node_bin "$INSTANCES_DIR"/*/instance.conf; do
+      if grep -qF "$d/" "$v"; then n=1; fi
+    done
+    if ((n == 0)); then rm -rf "$d"; info "Removed unused runtime ${d##*/}"; removed=$((removed + 1)); fi
+  done
+  rm -rf "${TMP_DIR:?}"/* 2>/dev/null || true
+  ((removed)) || info "Nothing to prune"
+}
+
+# =============================================================================
+#  cPanel integration
+# =============================================================================
+uapi_call() {
+  local out
+  out=$(uapi --output=json "$@" 2>&1) || { err "uapi $1 $2 failed: $out"; return 1; }
+  if ! grep -qE '"status"[[:space:]]*:[[:space:]]*1' <<<"$out"; then
+    err "uapi $1 $2: $(node_json '(j.result.errors||[]).join("; ")' <<<"$out" 2>/dev/null || echo "$out")"
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+domain_ip() {
+  have uapi || return 0
+  { uapi --output=json DomainInfo single_domain_data domain="$1" 2>/dev/null | json_get ip; } || true
+}
+
+# ensure_domain — make sure DOMAIN exists in the account and set DOCROOT
+ensure_domain() {
+  local d=$DOMAIN js owned parked roots r parent="" sub
+  if ! have uapi; then
+    if [[ $PROXY == htaccess && -z $DOCROOT ]]; then
+      die "cPanel UAPI not found. Pass --docroot /path/to/the/domain/root or --proxy none"
+    fi
+    return 0
+  fi
+  js=$(uapi --output=json DomainInfo list_domains 2>/dev/null) || die "uapi DomainInfo list_domains failed"
+  owned=$(node_json '[j.result.data.main_domain].concat(j.result.data.addon_domains||[], j.result.data.sub_domains||[])' <<<"$js")
+  parked=$(node_json '(j.result.data.parked_domains||[])' <<<"$js") || true
+  if grep -qxF "$d" <<<"$owned"; then
+    info "$d already exists in this cPanel account"
+  elif [[ -n $parked ]] && grep -qxF "$d" <<<"$parked"; then
+    die "$d is an alias (parked) domain. Use a subdomain or an addon domain that has its own document root."
+  else
+    roots=$(node_json '[j.result.data.main_domain].concat(j.result.data.addon_domains||[])' <<<"$js")
+    for r in $roots; do
+      if [[ $d == *".$r" ]] && ((${#r} > ${#parent})); then parent=$r; fi
+    done
+    [[ -n $parent ]] || die "$d is not part of this cPanel account. Add it under cPanel → Domains, or use a subdomain of: $(echo $roots)"
+    sub=${d%".$parent"}
+    info "Creating subdomain $d"
+    uapi_call SubDomain addsubdomain domain="$sub" rootdomain="$parent" dir="$d" >/dev/null ||
+      die "could not create subdomain $d"
+    ok "Subdomain $d created"
+  fi
+  if [[ -z $DOCROOT ]]; then
+    local try
+    for try in 1 2 3 4 5; do
+      DOCROOT=$(uapi --output=json DomainInfo single_domain_data domain="$d" 2>/dev/null | node_json 'j.result.data.documentroot' 2>/dev/null) || DOCROOT=""
+      [[ $DOCROOT == /* ]] && break
+      DOCROOT=""
+      sleep 2
+    done
+    [[ -n $DOCROOT ]] || die "could not read the document root of $d from cPanel"
+  fi
+  mkdir -p "$DOCROOT"
+  uapi SSL start_autossl_check >/dev/null 2>&1 || true
+}
+
+setup_postgres_managed() {
+  local user base
+  have uapi || die "--db postgres without --db-host needs cPanel (uapi). Pass --db-host/--db-name/--db-user/--db-pass for an external server."
+  local prefix=""
+  user=$(id -un)
+  prefix=$( { uapi --output=json Postgresql get_restrictions 2>/dev/null | json_get prefix; } || true)
+  [[ $prefix =~ ^[A-Za-z0-9_]+$ ]] || prefix="${user}_"
+  base="${prefix}n8n"
+  [[ $INSTANCE == default ]] || base="${base}_${INSTANCE//-/_}"
+  DB_NAME=$base DB_USER=$base DB_PASS=$(rand_alnum 32) DB_HOST=localhost DB_PORT=5432
+  info "Creating PostgreSQL database $DB_NAME"
+  uapi_call Postgresql create_database name="$DB_NAME" >/dev/null || die "could not create the database (is PostgreSQL enabled on this account?)"
+  uapi_call Postgresql create_user name="$DB_USER" password="$DB_PASS" >/dev/null || die "could not create the database user"
+  uapi_call Postgresql grant_all_privileges user="$DB_USER" database="$DB_NAME" >/dev/null || die "could not grant database privileges"
+  DB_MANAGED=yes
+  ok "PostgreSQL database ready"
+}
+
+drop_postgres_managed() {
+  [[ $DB == postgres && $DB_MANAGED == yes ]] && have uapi || return 0
+  uapi_call Postgresql delete_database name="$DB_NAME" >/dev/null || warn "could not delete database $DB_NAME"
+  uapi_call Postgresql delete_user name="$DB_USER" >/dev/null || warn "could not delete database user $DB_USER"
+}
+
+# =============================================================================
+#  Ports
+# =============================================================================
+port_free() {
+  "$NODE_EXE" -e '
+    const s = require("net").createServer();
+    s.once("error", () => process.exit(1));
+    s.listen(+process.argv[1], "127.0.0.1", () => s.close(() => process.exit(0)));' "$1" 2>/dev/null
+}
+
+pick_ports() {
+  local uid base p i used
+  uid=$(id -u)
+  local f
+  used=""
+  for f in "$INSTANCES_DIR"/*/instance.conf; do used+="$(sed -n 's/^PORT=//p' "$f")"$'\n'; done
+  base=$((20000 + (uid % 4000) * 4))
+  for i in $(seq 0 80); do
+    if ((i < 2)); then p=$((base + i * 2)); else p=$((20000 + (RANDOM % 9000) * 2)); fi
+    grep -qx "$p" <<<"$used" && continue
+    if port_free "$p" && port_free $((p + 1)); then PORT=$p BROKER_PORT=$((p + 1)); return 0; fi
+  done
+  die "could not find two free local ports"
+}
+
+# =============================================================================
+#  n8n environment
+# =============================================================================
+kv() { printf '%s=%q\n' "$1" "$2"; }
+
+render_env() {
+  local f="$I_DIR/n8n.env" push=sse builtin
+  [[ $PROXY == apache ]] && push=websocket
+  {
+    echo "# Generated by n8nctl — do not edit, this file is rewritten on every change."
+    echo "# Put your own settings in custom.env or use: n8nctl config set KEY=value"
+    kv N8N_HOST "$DOMAIN"
+    kv N8N_PROTOCOL https
+    kv N8N_PORT "$PORT"
+    kv N8N_LISTEN_ADDRESS 127.0.0.1
+    if ver_ge "${VERSION:-0}" 2.35.0; then kv N8N_WEBHOOK_URL "https://$DOMAIN/"; else kv WEBHOOK_URL "https://$DOMAIN/"; fi
+    kv N8N_EDITOR_BASE_URL "https://$DOMAIN/"
+    kv N8N_PROXY_HOPS 1
+    kv N8N_PUSH_BACKEND "$push"
+    kv N8N_SECURE_COOKIE true
+    kv N8N_USER_FOLDER "$I_DIR/data"
+    kv N8N_ENCRYPTION_KEY "$ENCRYPTION_KEY"
+    kv N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS true
+    kv N8N_RESTRICT_FILE_ACCESS_TO "$I_DIR/files"
+    kv GENERIC_TIMEZONE "$TIMEZONE"
+    kv TZ "$TIMEZONE"
+    kv NODE_ENV production
+    kv NODE_OPTIONS "--max-old-space-size=$MEMORY_MB"
+    kv UV_THREADPOOL_SIZE 4
+    echo
+    echo "# task runners (Code node) — kept on localhost"
+    ver_ge "${VERSION:-0}" 2.0.0 || kv N8N_RUNNERS_ENABLED true
+    kv N8N_RUNNERS_MODE internal
+    kv N8N_RUNNERS_BROKER_PORT "$BROKER_PORT"
+    kv N8N_RUNNERS_BROKER_LISTEN_ADDRESS 127.0.0.1
+    kv N8N_RUNNERS_MAX_CONCURRENCY "$CONCURRENCY"
+    kv N8N_RUNNERS_MAX_OLD_SPACE_SIZE "$((MEMORY_MB / 2 > 192 ? MEMORY_MB / 2 : 192))"
+    kv N8N_CONCURRENCY_PRODUCTION_LIMIT "$CONCURRENCY"
+    echo
+    echo "# housekeeping"
+    kv EXECUTIONS_DATA_PRUNE true
+    kv EXECUTIONS_DATA_MAX_AGE "$PRUNE_HOURS"
+    kv EXECUTIONS_DATA_PRUNE_MAX_COUNT 10000
+    kv N8N_DIAGNOSTICS_ENABLED false
+    kv N8N_VERSION_NOTIFICATIONS_ENABLED false
+    kv N8N_LOG_OUTPUT console
+    kv N8N_LOG_LEVEL info
+    echo
+    echo "# database"
+    if [[ $DB == postgres ]]; then
+      kv DB_TYPE postgresdb
+      kv DB_POSTGRESDB_HOST "$DB_HOST"
+      kv DB_POSTGRESDB_PORT "$DB_PORT"
+      kv DB_POSTGRESDB_DATABASE "$DB_NAME"
+      kv DB_POSTGRESDB_USER "$DB_USER"
+      kv DB_POSTGRESDB_PASSWORD "$DB_PASS"
+    else
+      kv DB_TYPE sqlite
+      kv DB_SQLITE_POOL_SIZE 2
+      kv DB_SQLITE_VACUUM_ON_STARTUP false
+    fi
+    echo
+    echo "# security profile: $PROFILE"
+    case $PROFILE in
+      strict)
+        kv NODE_FUNCTION_ALLOW_BUILTIN crypto
+        kv N8N_BLOCK_ENV_ACCESS_IN_NODE true
+        ;;
+      open)
+        kv NODE_FUNCTION_ALLOW_BUILTIN '*'
+        kv NODE_FUNCTION_ALLOW_EXTERNAL '*'
+        kv NODES_EXCLUDE '[]'
+        kv N8N_BLOCK_ENV_ACCESS_IN_NODE false
+        ;;
+      *)
+        builtin="crypto,url,util,path,querystring,buffer,zlib,stream,events,string_decoder"
+        kv NODE_FUNCTION_ALLOW_BUILTIN "$builtin"
+        kv N8N_BLOCK_ENV_ACCESS_IN_NODE true
+        ;;
+    esac
+  } >"$f.tmp"
+  chmod 600 "$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+
+write_custom_env_template() {
+  local f="$I_DIR/custom.env"
+  [[ -f $f ]] && return 0
+  cat >"$f" <<'EOF'
+# Your own n8n settings. Loaded after n8n.env, so anything here wins.
+# Change with `n8nctl config set KEY=value` (restarts n8n), or edit this file
+# and run `n8nctl restart`. All n8n variables: https://docs.n8n.io/hosting/configuration/environment-variables/
+#
+# --- Email: user invites and password resets ---
+# N8N_EMAIL_MODE=smtp
+# N8N_SMTP_HOST=mail.example.com
+# N8N_SMTP_PORT=465
+# N8N_SMTP_SSL=true
+# N8N_SMTP_USER=n8n@example.com
+# N8N_SMTP_PASS=change-me
+# N8N_SMTP_SENDER="n8n <n8n@example.com>"
+#
+# --- More logging ---
+# N8N_LOG_LEVEL=debug
+#
+# --- Community nodes ---
+# N8N_COMMUNITY_PACKAGES_ENABLED=true
+EOF
+  chmod 600 "$f"
+}
+
+load_env_files() {
+  set -a
+  # shellcheck source=/dev/null
+  . "$I_DIR/n8n.env"
+  # shellcheck source=/dev/null
+  if [[ -f $I_DIR/custom.env ]]; then . "$I_DIR/custom.env"; fi
+  set +a
+}
+
+# env_file_set FILE KEY VALUE / env_file_unset FILE KEY
+env_file_set() {
+  local f=$1 k=$2 v=$3
+  touch "$f"
+  chmod 600 "$f"
+  { grep -vE "^[[:space:]]*(export[[:space:]]+)?$k=" "$f" || true; printf '%s=%q\n' "$k" "$v"; } >"$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+
+env_file_unset() {
+  local f=$1 k=$2
+  [[ -f $f ]] || return 0
+  { grep -vE "^[[:space:]]*(export[[:space:]]+)?$k=" "$f" || true; } >"$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+
+# =============================================================================
+#  Reverse proxy
+# =============================================================================
+htaccess_block() {
+  cat <<EOF
+# BEGIN n8nctl:$INSTANCE
+# Managed by n8nctl — this block is rewritten automatically.
+# Sends https://$DOMAIN/ to n8n on 127.0.0.1:$PORT
+DirectoryIndex disabled
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteCond %{HTTPS} !=on
+RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+RewriteCond %{REQUEST_URI} !^/\.well-known/
+RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+RewriteCond %{REQUEST_URI} !^/\.well-known/
+RewriteRule ^(.*)$ http://127.0.0.1:$PORT/\$1 [P,L]
+</IfModule>
+<IfModule mod_headers.c>
+RequestHeader set X-Forwarded-Proto "https"
+</IfModule>
+# END n8nctl:$INSTANCE
+EOF
+}
+
+strip_block() {
+  awk -v b="# BEGIN n8nctl:$1" -v e="# END n8nctl:$1" '$0==b{s=1;next} $0==e{s=0;next} !s' "$2"
+}
+
+htaccess_apply() {
+  local f="$DOCROOT/.htaccess"
+  [[ -n $DOCROOT ]] || die "document root unknown — set it with: n8nctl config set docroot=/path"
+  mkdir -p "$DOCROOT"
+  if [[ -f $f && ! -f $f.n8nctl-orig ]]; then cp -p "$f" "$f.n8nctl-orig"; fi
+  {
+    htaccess_block
+    echo
+    if [[ -f $f ]]; then strip_block "$INSTANCE" "$f" | awk 'NF || seen {print; seen=1}'; fi
+  } >"$f.n8nctl-tmp"
+  chmod 644 "$f.n8nctl-tmp"
+  mv -f "$f.n8nctl-tmp" "$f"
+}
+
+htaccess_remove() {
+  local dr=${1:-$DOCROOT} f
+  f="$dr/.htaccess"
+  [[ -n $dr && -f $f ]] || return 0
+  strip_block "$INSTANCE" "$f" | awk 'NF || seen {print; seen=1}' >"$f.n8nctl-tmp"
+  if grep -q '[^[:space:]]' "$f.n8nctl-tmp"; then mv -f "$f.n8nctl-tmp" "$f"
+  else rm -f "$f.n8nctl-tmp" "$f"; fi
+}
+
+apache_snippet() {
+  cat <<EOF
+# n8n for $DOMAIN — Apache include for WHM/root users (enables websockets).
+# Save as BOTH:
+#   /etc/apache2/conf.d/userdata/ssl/2_4/$(id -un)/$DOMAIN/n8n.conf
+#   /etc/apache2/conf.d/userdata/std/2_4/$(id -un)/$DOMAIN/n8n.conf
+# then run as root:  /scripts/rebuildhttpdconf && /scripts/restartsrv_httpd
+ProxyRequests Off
+ProxyPreserveHost On
+RequestHeader set X-Forwarded-Proto "https"
+RewriteEngine On
+RewriteCond %{HTTP:Upgrade} =websocket [NC]
+RewriteRule ^/?(.*) ws://127.0.0.1:$PORT/\$1 [P,L]
+ProxyPass /.well-known !
+ProxyPass / http://127.0.0.1:$PORT/
+ProxyPassReverse / http://127.0.0.1:$PORT/
+EOF
+}
+
+proxy_apply() {
+  case $PROXY in
+    htaccess) htaccess_apply ;;
+    apache)
+      [[ -n $DOCROOT ]] && htaccess_remove
+      warn "Proxy mode 'apache' needs a root-installed Apache include. Show it with: n8nctl proxy show"
+      ;;
+    none) [[ -n $DOCROOT ]] && htaccess_remove || true ;;
+  esac
+}
+
+# public_code DOMAIN — HTTP status of https://DOMAIN/healthz (000 = unreachable)
+public_code() {
+  local d=$1 code="" ip
+  code=$(curl -sk -o /dev/null -w '%{http_code}' -m 12 "https://$d/healthz" 2>/dev/null) || true
+  if [[ -z $code || $code == 000 ]]; then
+    ip=$(domain_ip "$d")
+    if [[ -n $ip ]]; then
+      code=$(curl -sk -o /dev/null -w '%{http_code}' -m 12 --resolve "$d:443:$ip" "https://$d/healthz" 2>/dev/null) || true
+    fi
+  fi
+  echo "${code:-000}"
+}
+
+explain_public_code() {
+  case $1 in
+    200) ok "https://$DOMAIN/ is reachable" ;;
+    000) warn "https://$DOMAIN/ is not reachable yet. Check that the domain's DNS points to this server; the SSL certificate (AutoSSL) can take a few minutes." ;;
+    500) warn "Apache returned 500 — the host probably blocks proxy rules in .htaccess. Run: n8nctl doctor" ;;
+    502 | 503) warn "Apache cannot reach n8n (HTTP $1). It may still be starting; check: n8nctl status" ;;
+    404) warn "https://$DOMAIN/ returned 404 — the .htaccess file may not be applied (wrong document root?)" ;;
+    *) warn "https://$DOMAIN/ returned HTTP $1" ;;
+  esac
+}
+
+# proxy_probe DOMAIN DOCROOT — proves Apache may proxy from .htaccess to a local port
+proxy_probe() {
+  local d=$1 root=$2 port token dir pid body="" ip url
+  [[ -n $NODE_EXE && -d $root ]] || return 2
+  token=$(rand_hex 8)
+  port=""
+  for _ in 1 2 3 4 5 6 7 8; do
+    local p=$((40000 + RANDOM % 9000))
+    if port_free "$p"; then port=$p; break; fi
+  done
+  [[ -n $port ]] || return 2
+  "$NODE_EXE" -e 'require("http").createServer((q, r) => r.end(process.argv[2])).listen(+process.argv[1], "127.0.0.1")' "$port" "$token" 9>&- &
+  pid=$!
+  dir="$root/.n8nctl-probe-$token"
+  mkdir -p "$dir"
+  printf 'RewriteEngine On\nRewriteRule ^(.*)$ http://127.0.0.1:%s/$1 [P,L]\n' "$port" >"$dir/.htaccess"
+  chmod 755 "$dir"
+  chmod 644 "$dir/.htaccess"
+  sleep 1
+  ip=$(domain_ip "$d")
+  url=".n8nctl-probe-$token/ping"
+  for args in "https://$d/$url" "http://$d/$url" ${ip:+"--resolve $d:443:$ip https://$d/$url"} ${ip:+"--resolve $d:80:$ip http://$d/$url"}; do
+    # shellcheck disable=SC2086
+    body=$(curl -sk -m 10 $args 2>/dev/null) || true
+    [[ $body == "$token" ]] && break
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -rf "$dir"
+  [[ $body == "$token" ]]
+}
+
+# =============================================================================
+#  Process management
+# =============================================================================
+pid_file() { echo "$I_DIR/run/n8n.pid"; }
+read_pid() { local f; f=$(pid_file); if [[ -s $f ]]; then cat "$f"; fi; }
+
+is_running() {
+  local pid
+  pid=$(read_pid)
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r /proc/$pid/cmdline ]]; then
+    [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *n8n* ]] || return 1
+  fi
+  return 0
+}
+
+proc_uptime() { { ps -o etimes= -p "$1" 2>/dev/null | tr -d ' '; } || true; }
+proc_rss_mb() { { ps -eo pgid=,rss= 2>/dev/null | awk -v g="$1" '$1==g{s+=$2} END{printf "%d", s/1024}'; } || true; }
+health_ok() { curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$PORT/healthz" 2>/dev/null; }
+
+# ready_ok — like health_ok but also waits for the database (migrations) on n8n versions that offer it
+ready_ok() {
+  local code
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/healthz/readiness" 2>/dev/null) || true
+  case $code in
+    200) return 0 ;;
+    404) health_ok ;;
+    *) return 1 ;;
+  esac
+}
+
+start_instance() {
+  local rel="$I_DIR/current" node log="$I_DIR/logs/n8n.log" pid pidf i
+  local launcher='echo $$ >"$1"; shift; exec "$@"'
+  if is_running; then info "n8n is already running (pid $(read_pid))"; return 0; fi
+  [[ -f $rel/node_modules/n8n/bin/n8n ]] || die "n8n $VERSION is not installed. Run: n8nctl repair"
+  node=$(node_for_instance) || exit 1
+  NODE_EXE=$node
+  mkdir -p "$I_DIR/run" "$I_DIR/logs" "$I_DIR/files" "$I_DIR/data"
+  rm -f "$I_DIR/run/manual-stop"
+  if ! port_free "$PORT"; then
+    die "port $PORT is used by another program. Pick a new one with: n8nctl config set port=auto"
+  fi
+  printf '\n----- %s  n8nctl: starting n8n %s -----\n' "$(date '+%F %T')" "$VERSION" >>"$log"
+  pidf=$(pid_file)
+  rm -f "$pidf"
+  (
+    # fd 9 is n8nctl's lock: n8n must not inherit it, or every later command would wait forever
+    exec 9>&- >>"$log" 2>&1 </dev/null
+    cd "$I_DIR"
+    load_env_files
+    export PATH="${node%/*}:$PATH"
+    umask 077
+    # the launcher records its own pid, then becomes n8n (same pid, own session/process group)
+    if have setsid; then
+      exec setsid nohup bash -c "$launcher" n8nctl "$pidf" "$node" "$rel/node_modules/n8n/bin/n8n" start
+    else
+      exec nohup bash -c "$launcher" n8nctl "$pidf" "$node" "$rel/node_modules/n8n/bin/n8n" start
+    fi
+  ) &
+  for ((i = 0; i < 40; i++)); do
+    [[ -s $pidf ]] && break
+    sleep 0.25
+  done
+  sleep 2
+  pid=$(read_pid)
+  if ! is_running; then
+    tail -n 30 "$log" >&2 || true
+    die "n8n stopped right after starting — see the log above"
+  fi
+  log_event "started n8n $VERSION (pid $pid)"
+}
+
+stop_instance() {
+  local pid i
+  pid=$(read_pid)
+  if ! is_running; then rm -f "$(pid_file)"; return 0; fi
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  for ((i = 0; i < ${N8NCTL_STOP_TIMEOUT:-45}; i++)); do
+    is_running || break
+    sleep 1
+  done
+  if is_running; then
+    warn "n8n did not stop in time, forcing it"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+  rm -f "$(pid_file)"
+  log_event "stopped n8n"
+}
+
+# wait_healthy [SECONDS] — 0 healthy, 1 timeout, 2 process died
+wait_healthy() {
+  local t=${1:-300} i=0
+  while ((i < t)); do
+    if ready_ok; then
+      if [[ -t 2 ]] && ((!QUIET)); then printf '\r\033[K' >&2; fi
+      return 0
+    fi
+    is_running || { [[ -t 2 ]] && printf '\r\033[K' >&2; return 2; }
+    if [[ -t 2 ]] && ((!QUIET)); then
+      printf '\r  %s waiting for n8n to answer (%ss — the first start runs database migrations)%s' "$C_DIM" "$i" "$C_RESET" >&2
+    fi
+    sleep 3
+    i=$((i + 3))
+  done
+  [[ -t 2 ]] && printf '\r\033[K' >&2
+  return 1
+}
+
+# start_and_wait [SECONDS] — 0 healthy, 1 not answering, 2 could not start / exited.
+# Never exits the script: callers such as `update` must get the chance to roll back.
+start_and_wait() {
+  local rc=0
+  (start_instance) || return 2
+  wait_healthy "${N8NCTL_START_TIMEOUT:-${1:-300}}" || rc=$?
+  case $rc in
+    0) ok "n8n is up on 127.0.0.1:$PORT" ;;
+    2) tail -n 40 "$I_DIR/logs/n8n.log" >&2 || true; err "n8n exited during startup — see the log above" ;;
+    *) err "n8n is running but still not answering after ${N8NCTL_START_TIMEOUT:-${1:-300}}s. Follow the log with: n8nctl logs -f" ;;
+  esac
+  return "$rc"
+}
+
+# =============================================================================
+#  Cron watchdog
+# =============================================================================
+cron_line() { printf 'N8NCTL_HOME=%q %q cron >/dev/null 2>&1' "$N8NCTL_HOME" "$SELF_BIN"; }
+
+cron_install() {
+  have crontab || { warn "crontab is not available — n8n will not be restarted automatically"; return 0; }
+  local cur
+  cur=$(crontab -l 2>/dev/null | grep -vF "$CRON_TAG") || true
+  {
+    [[ -n $cur ]] && printf '%s\n' "$cur"
+    printf '* * * * * %s %s\n' "$(cron_line)" "$CRON_TAG"
+    printf '@reboot sleep 45; %s %s\n' "$(cron_line)" "$CRON_TAG"
+  } | crontab - || { warn "could not write the crontab"; return 0; }
+}
+
+cron_remove() {
+  have crontab || return 0
+  local cur
+  cur=$(crontab -l 2>/dev/null | grep -vF "$CRON_TAG") || true
+  if [[ -n $cur ]]; then printf '%s\n' "$cur" | crontab -; else crontab -r 2>/dev/null || true; fi
+}
+
+cron_installed() { local c; c=$(crontab -l 2>/dev/null) || return 1; [[ $c == *"$CRON_TAG"* ]]; }
+
+rotate_logs() {
+  local log="$I_DIR/logs/n8n.log" size i
+  [[ -f $log ]] || return 0
+  size=$(($(wc -c <"$log") / 1048576))
+  ((size >= LOG_MAX_MB)) || return 0
+  for ((i = LOG_KEEP - 1; i >= 1; i--)); do
+    if [[ -f $log.$i.gz ]]; then mv -f "$log.$i.gz" "$log.$((i + 1)).gz"; fi
+  done
+  gzip -c "$log" >"$log.1.gz" && : >"$log"
+  rm -f "$log.$((LOG_KEEP + 1)).gz"
+  log_event "rotated n8n.log"
+}
+
+# restarts in the last 15 minutes; refuses after 5 (crash loop)
+crashloop_guard() {
+  local f="$I_DIR/run/restarts" t cutoff
+  t=$(now)
+  cutoff=$((t - 900))
+  [[ -f $f ]] || : >"$f"
+  awk -v c="$cutoff" '$1 >= c' "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"
+  if (($(wc -l <"$f") >= 5)); then
+    if [[ ! -f $I_DIR/run/crashloop ]]; then
+      touch "$I_DIR/run/crashloop"
+      log_event "crash loop: n8n failed 5 times in 15 minutes, watchdog paused (run: n8nctl start)"
+    fi
+    return 1
+  fi
+  echo "$t" >>"$f"
+}
+
+watchdog_instance() {
+  local fails_f="$I_DIR/run/health-fails" fails up pid interval
+  rotate_logs
+  if [[ $AUTOSTART == yes && ! -f $I_DIR/run/manual-stop && ! -f $I_DIR/run/crashloop ]]; then
+    if ! is_running; then
+      if crashloop_guard; then
+        log_event "watchdog: n8n was not running, starting it"
+        start_instance >/dev/null 2>&1 || log_event "watchdog: start failed"
+      fi
+    elif [[ $HEALTH_RESTART == yes ]]; then
+      pid=$(read_pid)
+      up=$(proc_uptime "$pid")
+      if health_ok; then
+        rm -f "$fails_f"
+      elif [[ ${up:-0} -gt 300 ]]; then
+        fails=$(($(cat "$fails_f" 2>/dev/null || echo 0) + 1))
+        echo "$fails" >"$fails_f"
+        if ((fails >= 3)) && crashloop_guard; then
+          log_event "watchdog: n8n not answering for 3 minutes, restarting"
+          rm -f "$fails_f"
+          stop_instance
+          start_instance >/dev/null 2>&1 || log_event "watchdog: restart failed"
+        fi
+      fi
+    fi
+  fi
+  case $BACKUP_SCHEDULE in
+    daily) interval=86400 ;;
+    weekly) interval=604800 ;;
+    *) interval=0 ;;
+  esac
+  if ((interval > 0)) && (($(now) - ${LAST_BACKUP:-0} >= interval)) && [[ -d $I_DIR/data/.n8n || $DB == postgres ]]; then
+    if (do_backup scheduled) >/dev/null 2>&1; then
+      LAST_BACKUP=$(now)
+      save_conf
+      prune_backups >/dev/null 2>&1 || true
+      log_event "scheduled backup done"
+    else
+      LAST_BACKUP=$(($(now) - interval + 3600)) # retry in an hour
+      save_conf
+      log_event "scheduled backup FAILED"
+    fi
+  fi
+}
+
+# =============================================================================
+#  Backups
+# =============================================================================
+sqlite_snapshot() {
+  local src=$1 dst=$2 node=$NODE_EXE
+  rm -f "$dst"
+  # 1) Node's built-in SQLite (Node 22.5+)
+  local js='const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(process.argv[1]);db.prepare("VACUUM INTO ?").run(process.argv[2]);db.close()'
+  if [[ -n $node ]]; then
+    "$node" --no-warnings -e "$js" "$src" "$dst" 2>/dev/null && return 0
+    rm -f "$dst"
+    "$node" --no-warnings --experimental-sqlite -e "$js" "$src" "$dst" 2>/dev/null && return 0
+    rm -f "$dst"
+    # 2) the sqlite3 module that ships with n8n
+    "$node" -e '
+      const s = require(process.argv[3] + "/sqlite3");
+      const db = new s.Database(process.argv[1], e => {
+        if (e) process.exit(2);
+        db.run("VACUUM INTO ?", [process.argv[2]], e2 => db.close(() => process.exit(e2 ? 2 : 0)));
+      });' "$src" "$dst" "$I_DIR/current/node_modules" 2>/dev/null && return 0
+    rm -f "$dst"
+  fi
+  # 3) sqlite3 command line
+  if have sqlite3; then sqlite3 "$src" ".backup '$dst'" 2>/dev/null && return 0; fi
+  return 1
+}
+
+# do_backup LABEL — prints the archive path
+do_backup() {
+  local label=${1:-manual} ts stage arc n8n_dir="$I_DIR/data/.n8n" was=0
+  label=${label//[^A-Za-z0-9._-]/-}
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$I_DIR/backups" "$TMP_DIR"
+  stage=$(mktemp -d "$TMP_DIR/backup.XXXXXX")
+  mkdir -p "$stage/n8n" "$stage/config"
+  if [[ -d $n8n_dir ]]; then
+    local -a ex=(--exclude=./database.sqlite --exclude=./database.sqlite-wal --exclude=./database.sqlite-shm --exclude=./database.sqlite-journal)
+    [[ $BACKUP_BINARY == yes ]] || ex+=(--exclude=./binaryData)
+    { tar -C "$n8n_dir" "${ex[@]}" -cf - . || [[ $? -eq 1 ]]; } | tar -C "$stage/n8n" -xf -
+  fi
+  if [[ $DB == sqlite && -f $n8n_dir/database.sqlite ]]; then
+    if ! sqlite_snapshot "$n8n_dir/database.sqlite" "$stage/n8n/database.sqlite"; then
+      warn "online SQLite snapshot not possible here — pausing n8n for a consistent copy"
+      if is_running; then was=1; stop_instance; fi
+      cp -p "$n8n_dir/database.sqlite" "$stage/n8n/database.sqlite"
+      ((was)) && start_instance >/dev/null
+    fi
+  elif [[ $DB == postgres ]]; then
+    if have pg_dump; then
+      PGPASSWORD=$DB_PASS pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -Fc -f "$stage/postgres.dump" "$DB_NAME" ||
+        { rm -rf "$stage"; die "pg_dump failed"; }
+    else
+      warn "pg_dump not found — the backup contains settings and files but NOT the PostgreSQL data"
+    fi
+  fi
+  local f
+  for f in instance.conf n8n.env custom.env; do
+    if [[ -f $I_DIR/$f ]]; then cp -p "$I_DIR/$f" "$stage/config/$f"; fi
+  done
+  {
+    echo "format=1"
+    echo "instance=$INSTANCE"
+    echo "domain=$DOMAIN"
+    echo "n8n_version=$VERSION"
+    echo "db=$DB"
+    echo "created=$(date -u +%FT%TZ)"
+    echo "label=$label"
+    echo "n8nctl=$N8NCTL_VERSION"
+  } >"$stage/BACKUP_INFO"
+  arc="$I_DIR/backups/${INSTANCE}_${ts}_${label}.tar.gz"
+  (umask 077 && tar -C "$stage" -czf "$arc.partial" .) || { rm -rf "$stage" "$arc.partial"; die "could not write the backup (disk quota?)"; }
+  mv -f "$arc.partial" "$arc"
+  rm -rf "$stage"
+  log_event "backup created: ${arc##*/}"
+  echo "$arc"
+}
+
+# list_backups [SUFFIX] — full paths, newest first (prints nothing when there are none)
+list_backups() {
+  local -a files=("$I_DIR"/backups/*"${1:-}".tar.gz)
+  ((${#files[@]})) || return 0
+  ls -1t "${files[@]}"
+}
+
+prune_backups() {
+  local keep=${1:-$BACKUP_KEEP} i=0 f
+  [[ $keep =~ ^[0-9]+$ ]] && ((keep >= 1)) || die "number of backups to keep must be 1 or more"
+  while IFS= read -r f; do
+    [[ $f == "$I_DIR/backups/"*.tar.gz ]] || continue
+    i=$((i + 1))
+    if ((i > keep)); then rm -f "$f"; info "Removed old backup ${f##*/}"; fi
+  done < <(list_backups)
+}
+
+backup_info_get() { tar -xzOf "$1" ./BACKUP_INFO 2>/dev/null | sed -n "s/^$2=//p" | head -n1; }
+
+# restore_archive FILE — replaces this instance's data with the archive (n8n must be stopped)
+restore_archive() {
+  local file=$1 stage key bver
+  mkdir -p "$TMP_DIR"
+  stage=$(mktemp -d "$TMP_DIR/restore.XXXXXX")
+  tar -C "$stage" -xzf "$file" || { rm -rf "$stage"; die "cannot read $file"; }
+  [[ -f $stage/BACKUP_INFO && -d $stage/n8n ]] || { rm -rf "$stage"; die "$file is not an n8nctl backup"; }
+  bver=$(sed -n 's/^n8n_version=//p' "$stage/BACKUP_INFO")
+  local bdb
+  bdb=$(sed -n 's/^db=//p' "$stage/BACKUP_INFO")
+  if [[ -n $bdb && $bdb != "$DB" ]]; then
+    rm -rf "$stage"
+    die "this backup is from a $bdb instance but '$INSTANCE' uses $DB — restore it into an instance with the same database type"
+  fi
+  # build the new data folder next to the live one, then swap — the live data is untouched if copying fails
+  mkdir -p "$I_DIR/data"
+  rm -rf "$I_DIR/data/.n8n.restoring"
+  if ! cp -a "$stage/n8n" "$I_DIR/data/.n8n.restoring"; then
+    rm -rf "$stage" "$I_DIR/data/.n8n.restoring"
+    die "could not copy the backup into place (disk quota?) — the current data was not changed"
+  fi
+  chmod 700 "$I_DIR/data/.n8n.restoring"
+  if [[ -d $I_DIR/data/.n8n ]]; then
+    rm -rf "$I_DIR/data/.n8n.before-restore"
+    mv "$I_DIR/data/.n8n" "$I_DIR/data/.n8n.before-restore"
+  fi
+  mv "$I_DIR/data/.n8n.restoring" "$I_DIR/data/.n8n"
+  if [[ -f $stage/postgres.dump ]]; then
+    if [[ $DB == postgres ]] && have pg_restore; then
+      PGPASSWORD=$DB_PASS pg_restore --clean --if-exists --no-owner -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" "$stage/postgres.dump" ||
+        warn "pg_restore reported errors — check your workflows"
+    else
+      warn "the backup holds a PostgreSQL dump but pg_restore (or a PostgreSQL instance) is not available"
+    fi
+  fi
+  # the encryption key must match the credentials inside the backup
+  key=$(sed -n 's/^N8N_ENCRYPTION_KEY=//p' "$stage/config/n8n.env" 2>/dev/null | head -n1) || true
+  if [[ -n $key && $key != "$ENCRYPTION_KEY" ]]; then
+    ENCRYPTION_KEY=$key
+    info "Using the encryption key stored in the backup"
+  fi
+  RESTORED_VERSION=$bver
+  rm -rf "$stage"
+}
+
+# =============================================================================
+#  Commands
+# =============================================================================
+normalize_args() {
+  # turns --key=value into --key value; result in ARGS
+  ARGS=()
+  local a
+  for a in "$@"; do
+    if [[ $a == --*=* ]]; then ARGS+=("${a%%=*}" "${a#*=}"); else ARGS+=("$a"); fi
+  done
+}
+
+need_val() { [[ $1 -ge 2 ]] || die "option $2 needs a value"; }
+
+install_self() {
+  mkdir -p "$BIN_DIR"
+  if ! grep -qs '^N8NCTL_VERSION=' "$SELF_PATH"; then
+    # running from a pipe (curl | bash): fetch a copy to keep on disk
+    fetch "https://github.com/$N8NCTL_REPO/releases/latest/download/n8nctl" >"$SELF_BIN.tmp" ||
+      die "cannot download n8nctl — use the install.sh one-liner instead"
+    chmod 755 "$SELF_BIN.tmp"
+    mv -f "$SELF_BIN.tmp" "$SELF_BIN"
+  elif [[ $SELF_PATH != "$SELF_BIN" ]]; then
+    cp "$SELF_PATH" "$SELF_BIN.tmp"
+    chmod 755 "$SELF_BIN.tmp"
+    mv -f "$SELF_BIN.tmp" "$SELF_BIN"
+  fi
+  mkdir -p "$HOME/bin"
+  ln -sfn "$SELF_BIN" "$HOME/bin/n8nctl"
+  if ! grep -qs 'HOME/bin' "$HOME/.bashrc" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n# added by n8nctl\nexport PATH="$HOME/bin:$PATH"\n' >>"$HOME/.bashrc"
+  fi
+}
+
+cmd_install() {
+  local domain="" version="" channel=stable method=auto db=sqlite memory=512 tz="" profile=standard
+  local proxy=htaccess docroot="" port="" prune=168 backup=daily keep=7 concurrency=5
+  local db_host="" db_port=5432 db_name="" db_user="" db_pass="" do_start=1 do_cron=1 allow_root=0 rc=0 code
+  normalize_args "$@"
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  while (($#)); do
+    case $1 in
+      -d | --domain) need_val $# "$1"; domain=$2; shift 2 ;;
+      --version | --n8n-version) need_val $# "$1"; version=$2; shift 2 ;;
+      --channel) need_val $# "$1"; channel=$2; shift 2 ;;
+      --method) need_val $# "$1"; method=$2; shift 2 ;;
+      --node) need_val $# "$1"; [[ $2 == auto ]] || FORCE_NODE=$2; shift 2 ;;
+      --db) need_val $# "$1"; db=$2; shift 2 ;;
+      --db-host) need_val $# "$1"; db_host=$2; shift 2 ;;
+      --db-port) need_val $# "$1"; db_port=$2; shift 2 ;;
+      --db-name) need_val $# "$1"; db_name=$2; shift 2 ;;
+      --db-user) need_val $# "$1"; db_user=$2; shift 2 ;;
+      --db-pass) need_val $# "$1"; db_pass=$2; shift 2 ;;
+      --memory) need_val $# "$1"; memory=$2; shift 2 ;;
+      --concurrency) need_val $# "$1"; concurrency=$2; shift 2 ;;
+      --tz | --timezone) need_val $# "$1"; tz=$2; shift 2 ;;
+      --profile) need_val $# "$1"; profile=$2; shift 2 ;;
+      --proxy) need_val $# "$1"; proxy=$2; shift 2 ;;
+      --docroot) need_val $# "$1"; docroot=$2; shift 2 ;;
+      --port) need_val $# "$1"; port=$2; shift 2 ;;
+      --prune-hours) need_val $# "$1"; prune=$2; shift 2 ;;
+      --backup) need_val $# "$1"; backup=$2; shift 2 ;;
+      --backup-keep) need_val $# "$1"; keep=$2; shift 2 ;;
+      --no-start) do_start=0; shift ;;
+      --no-cron) do_cron=0; shift ;;
+      --allow-root) allow_root=1; shift ;;
+      -h | --help) help_install; return 0 ;;
+      *) die "unknown option for install: $1 (see: n8nctl install --help)" ;;
+    esac
+  done
+
+  if [[ $(id -u) -eq 0 && $allow_root -eq 0 ]]; then
+    die "do not run n8n as root. Log in as the cPanel user (cPanel → Terminal) and run the installer there."
+  fi
+
+  set_instance "${INSTANCE:-default}"
+  [[ $INSTANCE =~ ^[a-z][a-z0-9-]{0,19}$ ]] || die "instance name must be lowercase letters, digits or '-' (max 20)"
+  [[ -f $I_CONF ]] && die "instance '$INSTANCE' is already installed. Use 'n8nctl repair', 'n8nctl update' or install another with -i NAME."
+
+  if [[ -z $domain ]] && ((TTY_OK && !ASSUME_YES)); then
+    local main=""
+    if have uapi; then main=$( { uapi --output=json DomainInfo list_domains 2>/dev/null | json_get main_domain; } || true); fi
+    echo >/dev/tty
+    printf '%sn8nctl %s%s — install n8n on this hosting account\n\n' "$C_BOLD" "$N8NCTL_VERSION" "$C_RESET" >/dev/tty
+    ask domain "Domain for n8n (a subdomain is created if needed)" "${main:+n8n.$main}"
+    ask db "Database — sqlite (simple) or postgres (larger workloads)" "$db"
+    ask profile "Code node security — strict, standard or open" "$profile"
+    ask memory "Memory limit for n8n in MB" "$memory"
+    ask backup "Automatic backups — daily, weekly or off" "$backup"
+  fi
+  [[ -n $domain ]] || die "--domain is required, e.g. n8nctl install --domain n8n.example.com"
+
+  domain=${domain,,}
+  domain=${domain#http://}
+  domain=${domain#https://}
+  domain=${domain%%/*}
+  [[ $domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "invalid domain: $domain"
+  [[ $db =~ ^(sqlite|postgres)$ ]] || die "--db must be sqlite or postgres"
+  [[ $method =~ ^(auto|bundle|npm)$ ]] || die "--method must be auto, bundle or npm"
+  [[ $channel =~ ^(stable|beta)$ ]] || die "--channel must be stable or beta"
+  [[ $profile =~ ^(strict|standard|open)$ ]] || die "--profile must be strict, standard or open"
+  [[ $proxy =~ ^(htaccess|apache|none)$ ]] || die "--proxy must be htaccess, apache or none"
+  [[ $backup =~ ^(daily|weekly|off)$ ]] || die "--backup must be daily, weekly or off"
+  [[ $memory =~ ^[0-9]+$ ]] && ((memory >= 256)) || die "--memory must be at least 256 (MB)"
+  [[ $concurrency =~ ^[0-9]+$ ]] && ((concurrency >= 1)) || die "--concurrency must be a positive number"
+  [[ $keep =~ ^[0-9]+$ ]] || die "--backup-keep must be a number"
+  [[ $prune =~ ^[0-9]+$ ]] || die "--prune-hours must be a number"
+  [[ -z $port || $port =~ ^[0-9]+$ ]] || die "--port must be a number"
+  tz=${tz:-$(detect_timezone)}
+  if [[ -d /usr/share/zoneinfo && ! -e /usr/share/zoneinfo/$tz ]]; then die "unknown timezone: $tz"; fi
+
+  take_lock
+  log_event "install started for $domain"
+
+  step "Checking this server"
+  [[ $(uname -s) == Linux ]] || die "n8nctl runs on Linux servers only"
+  local miss=() t
+  for t in curl tar gzip awk sed grep; do have "$t" || miss+=("$t"); done
+  ((${#miss[@]} == 0)) || die "missing tools: ${miss[*]}"
+  ver_ge "$(glibc_version)" 2.28 || die "glibc $(glibc_version) is too old (2.28+ needed — CentOS 7 / CloudLinux 7 cannot run current n8n)"
+  ok "Linux $(uname -m), glibc $(glibc_version)"
+
+  step "Installing n8nctl"
+  mkdir -p "$N8NCTL_HOME" "$INSTANCES_DIR" "$LOG_DIR" "$RUN_DIR" "$TMP_DIR"
+  chmod 700 "$N8NCTL_HOME"
+  install_self
+  ok "n8nctl $N8NCTL_VERSION → $SELF_BIN (also ~/bin/n8nctl)"
+
+  step "Resolving n8n version"
+  resolve_target "$version" "$method" "$channel"
+  ok "n8n $T_VERSION via ${T_METHOD}${T_NODE_MAJOR:+ (Node.js $T_NODE_MAJOR)}"
+
+  conf_defaults
+  NAME=$INSTANCE DOMAIN=$domain DOCROOT=$docroot PROXY=$proxy VERSION=$T_VERSION CHANNEL=$channel METHOD=$method
+  NODE=${FORCE_NODE:-auto} DB=$db MEMORY_MB=$memory CONCURRENCY=$concurrency TIMEZONE=$tz PROFILE=$profile
+  PRUNE_HOURS=$prune BACKUP_SCHEDULE=$backup BACKUP_KEEP=$keep CREATED_AT=$(date -u +%FT%TZ)
+  LAST_BACKUP=$(now)
+
+  # Check the domain before the long download whenever a Node.js is already here to read cPanel's answers.
+  local domain_done=0
+  NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+  if [[ $PROXY != none && -n $NODE_EXE ]]; then
+    step "Setting up $domain"
+    ensure_domain
+    domain_done=1
+  fi
+
+  step "Getting n8n $T_VERSION"
+  install_release
+  NODE_EXE=$REL_NODE
+
+  if [[ $PROXY != none ]] && ((!domain_done)); then
+    step "Setting up $domain"
+    ensure_domain
+  fi
+  if [[ -n $DOCROOT ]]; then ok "Document root: $DOCROOT"; fi
+
+  step "Writing configuration"
+  mkdir -p "$I_DIR"/{data,files,logs,run,backups}
+  chmod 700 "$I_DIR" "$I_DIR/data" "$I_DIR/backups"
+  if [[ -n $port ]]; then
+    port_free "$port" && port_free $((port + 1)) || die "port $port or $((port + 1)) is in use"
+    PORT=$port BROKER_PORT=$((port + 1))
+  else
+    pick_ports
+  fi
+
+  if [[ $db == postgres ]]; then
+    step "Database"
+    if [[ -n $db_host ]]; then
+      [[ -n $db_name && -n $db_user ]] || die "--db-host needs --db-name and --db-user (password: --db-pass, N8NCTL_DB_PASS or prompt)"
+      db_pass=${db_pass:-${N8NCTL_DB_PASS:-}}
+      if [[ -z $db_pass ]] && ((TTY_OK && !ASSUME_YES)); then
+        printf '%s?%s Password for PostgreSQL user %s: ' "$C_CYAN" "$C_RESET" "$db_user" >/dev/tty
+        IFS= read -rs db_pass </dev/tty || db_pass=""
+        echo >/dev/tty
+      fi
+      DB_HOST=$db_host DB_PORT=$db_port DB_NAME=$db_name DB_USER=$db_user DB_PASS=$db_pass DB_MANAGED=no
+      ok "Using PostgreSQL at $DB_HOST:$DB_PORT/$DB_NAME"
+    else
+      setup_postgres_managed
+    fi
+  fi
+  ENCRYPTION_KEY=$(rand_hex 32)
+  save_conf
+  link_release "$VERSION"
+  render_env
+  write_custom_env_template
+  proxy_apply
+  ok "Instance '$INSTANCE' on 127.0.0.1:$PORT, proxy: $PROXY"
+
+  if ((do_start)); then
+    step "Starting n8n"
+    start_and_wait 360 || rc=$?
+  fi
+  if ((do_cron)); then
+    cron_install
+    cron_installed && ok "Watchdog enabled (cron, every minute)"
+  fi
+  log_event "install finished (n8n $VERSION, rc=$rc)"
+  ((rc == 0)) || die "installation finished but n8n is not healthy yet — check: n8nctl logs"
+
+  if ((do_start)) && [[ $PROXY == htaccess ]]; then
+    step "Checking https://$DOMAIN/"
+    code=$(public_code "$DOMAIN")
+    explain_public_code "$code"
+  fi
+
+  cat >&2 <<EOF
+
+${C_GREEN}${C_BOLD}n8n is installed.${C_RESET}
+
+  Open      ${C_BOLD}https://$DOMAIN/${C_RESET}  and create the owner account ${C_YELLOW}now${C_RESET}
+            (until an owner exists, whoever opens the URL first can claim this n8n)
+  Instance  $INSTANCE · n8n $VERSION · Node.js $(node_version_of "$NODE_EXE") · $DB
+  Data      $I_DIR/data
+  Backups   $BACKUP_SCHEDULE, keeping $BACKUP_KEEP
+
+  ${C_DIM}n8nctl status        n8nctl logs -f        n8nctl update
+  n8nctl backup        n8nctl config list    n8nctl doctor
+  n8nctl help          (open a new terminal if 'n8nctl' is not found yet)${C_RESET}
+
+EOF
+}
+
+cmd_repair() {
+  local code
+  take_lock
+  select_instance
+  step "Repairing instance '$INSTANCE'"
+  install_self
+  if [[ ! -f $RELEASES_DIR/$VERSION/.complete ]] || ! node_for_instance >/dev/null 2>&1; then
+    info "n8n $VERSION is missing, downloading it again"
+    resolve_target "$VERSION" "$METHOD" "$CHANNEL"
+    install_release
+  fi
+  NODE_EXE=$(node_for_instance) || exit 1
+  link_release "$VERSION"
+  if [[ $PROXY == htaccess ]]; then ensure_domain; fi
+  mkdir -p "$I_DIR"/{data,files,logs,run,backups}
+  rm -f "$I_DIR/run/crashloop" "$I_DIR/run/restarts"
+  if ! is_running && ! port_free "$PORT"; then
+    warn "port $PORT is taken, choosing a new one"
+    pick_ports
+  fi
+  save_conf
+  render_env
+  write_custom_env_template
+  proxy_apply
+  cron_install
+  ok "Configuration rewritten"
+  if [[ $AUTOSTART == yes ]]; then
+    stop_instance
+    start_and_wait 300 || true
+  fi
+  if [[ $PROXY == htaccess ]]; then
+    code=$(public_code "$DOMAIN")
+    explain_public_code "$code"
+  fi
+}
+
+cmd_start() {
+  take_lock
+  select_instance
+  rm -f "$I_DIR/run/crashloop" "$I_DIR/run/restarts" "$I_DIR/run/manual-stop"
+  if is_running; then ok "n8n is already running"; return 0; fi
+  start_and_wait 300 || exit 1
+}
+
+cmd_stop() {
+  take_lock
+  select_instance
+  mkdir -p "$I_DIR/run"
+  touch "$I_DIR/run/manual-stop"
+  if ! is_running; then info "n8n is not running"; return 0; fi
+  stop_instance
+  ok "n8n stopped (the watchdog will not restart it until: n8nctl start)"
+}
+
+cmd_restart() {
+  take_lock
+  select_instance
+  rm -f "$I_DIR/run/crashloop" "$I_DIR/run/restarts" "$I_DIR/run/manual-stop"
+  info "Restarting n8n"
+  stop_instance
+  start_and_wait 300 || exit 1
+}
+
+cmd_enable() {
+  take_lock
+  select_instance
+  AUTOSTART=yes
+  save_conf
+  rm -f "$I_DIR/run/manual-stop" "$I_DIR/run/crashloop"
+  cron_installed || cron_install
+  ok "Autostart enabled for '$INSTANCE'"
+  if ! is_running; then start_and_wait 300 || exit 1; fi
+}
+
+cmd_disable() {
+  take_lock
+  select_instance
+  AUTOSTART=no
+  save_conf
+  stop_instance
+  ok "Instance '$INSTANCE' stopped and will not start automatically (n8nctl enable to undo)"
+}
+
+state_of() {
+  local pid up
+  if is_running; then
+    pid=$(read_pid)
+    up=$(proc_uptime "$pid")
+    if health_ok; then echo running
+    elif ((${up:-0} < 300)); then echo starting
+    else echo unhealthy; fi
+  elif [[ -f $I_DIR/run/crashloop ]]; then echo crash-loop
+  elif [[ -f $I_DIR/run/manual-stop || $AUTOSTART != yes ]]; then echo stopped
+  else echo down; fi
+}
+
+cmd_status() {
+  local deep=0 state pid="" up="" rss="" nbk last="" code="" watchdog=no node_v
+  for a in "$@"; do
+    case $a in
+      --deep | --public) deep=1 ;;
+      *) die "unknown option for status: $a" ;;
+    esac
+  done
+  select_instance
+  state=$(state_of)
+  if is_running; then
+    pid=$(read_pid)
+    up=$(proc_uptime "$pid")
+    rss=$(proc_rss_mb "$pid")
+  fi
+  nbk=$(find "$I_DIR/backups" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' ')
+  last=$(list_backups | head -n1) || true
+  cron_installed && watchdog=yes
+  node_v=$(node_version_of "${NODE_EXE:-/nonexistent}")
+  ((deep)) && code=$(public_code "$DOMAIN")
+
+  if ((JSON)); then
+    printf '{'
+    printf '"instance":%s,"state":%s,"pid":%s,"uptime_seconds":%s,' "$(jstr "$INSTANCE")" "$(jstr "$state")" "${pid:-null}" "${up:-null}"
+    printf '"url":%s,"version":%s,"previous_version":%s,"node":%s,' "$(jstr "https://$DOMAIN/")" "$(jstr "$VERSION")" "$(jstr "$PREV_VERSION")" "$(jstr "$node_v")"
+    printf '"port":%s,"db":%s,"memory_rss_mb":%s,"memory_limit_mb":%s,' "$PORT" "$(jstr "$DB")" "${rss:-null}" "$MEMORY_MB"
+    printf '"data_mb":%s,"backups":%s,"last_backup":%s,' "$(dir_mb "$I_DIR/data")" "$nbk" "$(jstr "${last##*/}")"
+    printf '"autostart":%s,"watchdog":%s,"public_http":%s}\n' "$(jstr "$AUTOSTART")" "$(jstr "$watchdog")" "$(jstr "$code")"
+    return 0
+  fi
+
+  local color=$C_YELLOW icon="●"
+  case $state in running) color=$C_GREEN ;; stopped | down | crash-loop) color=$C_RED icon="○" ;; esac
+  printf '\n%sn8n · %s%s\n' "$C_BOLD" "$INSTANCE" "$C_RESET"
+  printf '  %-11s %s%s %s%s' "State" "$color" "$icon" "$state" "$C_RESET"
+  [[ -n $pid ]] && printf '  (pid %s, up %s)' "$pid" "$(human_age "${up:-0}")"
+  echo
+  [[ $state == crash-loop ]] && printf '  %-11s %s\n' "" "watchdog paused after repeated crashes — see: n8nctl logs; then: n8nctl start"
+  printf '  %-11s https://%s/\n' "URL" "$DOMAIN"
+  [[ -n $code ]] && printf '  %-11s HTTP %s\n' "Public" "$code"
+  printf '  %-11s %s%s · Node.js %s\n' "Version" "$VERSION" "${PREV_VERSION:+ (previous $PREV_VERSION)}" "$node_v"
+  printf '  %-11s %s (task broker %s) · proxy %s\n' "Port" "$PORT" "$BROKER_PORT" "$PROXY"
+  printf '  %-11s %s\n' "Database" "$DB${DB_NAME:+ ($DB_NAME)}"
+  printf '  %-11s %s / limit %s MB · profile %s\n' "Memory" "${rss:+$rss MB}${rss:-—}" "$MEMORY_MB" "$PROFILE"
+  printf '  %-11s %s (%s MB)\n' "Data" "$I_DIR/data" "$(dir_mb "$I_DIR/data")"
+  if [[ -n $last ]]; then
+    printf '  %-11s %s · last %s ago · schedule %s\n' "Backups" "$nbk" "$(human_age $(($(now) - $(stat -c %Y "$last" 2>/dev/null || now))))" "$BACKUP_SCHEDULE"
+  else
+    printf '  %-11s none yet · schedule %s\n' "Backups" "$BACKUP_SCHEDULE"
+  fi
+  printf '  %-11s cron %s · autostart %s\n\n' "Watchdog" "$watchdog" "$AUTOSTART"
+}
+
+cmd_list() {
+  local n found=0
+  if ((JSON)); then
+    printf '['
+    for n in $(list_instances); do
+      ( set_instance "$n"; load_conf
+        ((found)) && printf ','
+        printf '{"instance":%s,"state":%s,"version":%s,"url":%s}' "$(jstr "$n")" "$(jstr "$(state_of)")" "$(jstr "$VERSION")" "$(jstr "https://$DOMAIN/")" )
+      found=1
+    done
+    printf ']\n'
+    return 0
+  fi
+  printf '%-14s %-11s %-12s %s\n' INSTANCE STATE VERSION URL
+  for n in $(list_instances); do
+    (set_instance "$n"; load_conf; printf '%-14s %-11s %-12s https://%s/\n' "$n" "$(state_of)" "$VERSION" "$DOMAIN")
+    found=1
+  done
+  ((found)) || echo "(no instances — install one with: n8nctl install --domain n8n.example.com)"
+}
+
+cmd_logs() {
+  local follow=0 lines=100 file
+  normalize_args "$@"
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  select_instance
+  file="$I_DIR/logs/n8n.log"
+  while (($#)); do
+    case $1 in
+      -f | --follow) follow=1; shift ;;
+      -n | --lines) need_val $# "$1"; lines=$2; shift 2 ;;
+      --watchdog | --n8nctl) file="$LOG_DIR/n8nctl.log"; shift ;;
+      *) die "unknown option for logs: $1" ;;
+    esac
+  done
+  [[ -f $file ]] || die "no log yet: $file"
+  if ((follow)); then tail -n "$lines" -F "$file"; else tail -n "$lines" "$file"; fi
+}
+
+cmd_update() {
+  local target="" no_backup=0 force=0 bk="" old_version old_node old_prev rc=0
+  normalize_args "$@"
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  while (($#)); do
+    case $1 in
+      --no-backup) no_backup=1; shift ;;
+      --force) force=1; shift ;;
+      --channel) need_val $# "$1"; target=$2; shift 2 ;;
+      -*) die "unknown option for update: $1" ;;
+      *) target=$1; shift ;;
+    esac
+  done
+  take_lock
+  select_instance
+  [[ $NODE != auto ]] && FORCE_NODE=$NODE
+  step "Checking for updates"
+  resolve_target "${target:-$CHANNEL}" "$METHOD" "$CHANNEL"
+  if [[ $T_VERSION == "$VERSION" ]] && ((!force)); then
+    ok "n8n $VERSION is already installed — nothing to update"
+    return 0
+  fi
+  if ver_ge "$VERSION" "$T_VERSION" && [[ $T_VERSION != "$VERSION" ]]; then
+    warn "n8n $T_VERSION is OLDER than the installed $VERSION. Downgrades can break the database."
+    confirm "Downgrade anyway?" || die "cancelled"
+  fi
+  info "Updating n8n $VERSION → $T_VERSION"
+
+  step "Getting n8n $T_VERSION"
+  install_release
+
+  local keep_stopped=0
+  if ! is_running && [[ -f $I_DIR/run/manual-stop || $AUTOSTART != yes ]]; then keep_stopped=1; fi
+
+  step "Stopping n8n"
+  stop_instance
+  if ((!no_backup)); then
+    step "Backing up before the update"
+    bk=$(do_backup "pre-update-$VERSION")
+    ok "Backup: $bk"
+  fi
+
+  step "Switching to n8n $T_VERSION"
+  old_version=$VERSION
+  old_node=$NODE
+  old_prev=$PREV_VERSION
+  PREV_VERSION=$VERSION
+  VERSION=$T_VERSION
+  link_release "$VERSION"
+  save_conf
+  render_env
+  start_and_wait 420 || rc=$?
+  if ((rc == 0)); then
+    log_event "updated $old_version -> $VERSION"
+    ok "n8n is now $VERSION (roll back any time with: n8nctl rollback)"
+    prune_backups >/dev/null 2>&1 || true
+    if ((keep_stopped)); then
+      stop_instance
+      touch "$I_DIR/run/manual-stop"
+      info "n8n was stopped before the update, so it is stopped again (n8nctl start)"
+    fi
+    return 0
+  fi
+
+  err "n8n $VERSION did not come up — rolling back to $old_version"
+  stop_instance
+  VERSION=$old_version
+  PREV_VERSION=$old_prev
+  NODE=$old_node
+  link_release "$VERSION"
+  if [[ -n $bk ]]; then
+    restore_archive "$bk"
+    info "Restored the data from before the update"
+  fi
+  save_conf
+  render_env
+  log_event "update to $T_VERSION failed, rolled back to $VERSION"
+  if start_and_wait 300; then
+    die "update to $T_VERSION failed; n8n $VERSION is running again with the data from before the update. See why: n8nctl logs -n 300"
+  fi
+  die "update to $T_VERSION failed and n8n $VERSION did not start either. Check: n8nctl logs -n 300 — your data is safe in ${bk:-$I_DIR/data}"
+}
+
+cmd_rollback() {
+  local restore=ask bk="" to
+  for a in "$@"; do
+    case $a in
+      --restore-data) restore=yes ;;
+      --keep-data) restore=no ;;
+      *) die "unknown option for rollback: $a" ;;
+    esac
+  done
+  take_lock
+  select_instance
+  to=$PREV_VERSION
+  [[ -n $to ]] || die "no previous version is recorded for '$INSTANCE'"
+  [[ -f $RELEASES_DIR/$to/.complete ]] || die "release $to is no longer on disk — install it with: n8nctl update $to"
+  bk=$(list_backups "_pre-update-$to" | head -n1) || true
+  warn "Rolling back n8n $VERSION → $to."
+  if [[ -n $bk && $restore == ask ]]; then
+    info "Found the backup taken before the update: ${bk##*/}"
+    info "Restoring it undoes database changes made by $VERSION, but loses executions/edits made since then."
+    if confirm "Restore that backup as part of the rollback?"; then restore=yes; else restore=no; fi
+  fi
+  [[ -z $bk ]] && restore=no
+  stop_instance
+  if [[ $restore == yes ]]; then
+    do_backup "pre-rollback-$VERSION" >/dev/null
+    restore_archive "$bk"
+  fi
+  PREV_VERSION=$VERSION
+  VERSION=$to
+  link_release "$VERSION"
+  save_conf
+  render_env
+  start_and_wait 300 || die "n8n $VERSION did not start after the rollback. Try: n8nctl rollback (to go forward again) or n8nctl restore"
+  log_event "rolled back to $VERSION"
+  ok "Now running n8n $VERSION"
+}
+
+cmd_backup() {
+  local sub=${1:-create}
+  [[ $sub == -* ]] && sub=create || shift || true
+  case $sub in
+    create | now)
+      local out="" label=manual f
+      normalize_args "$@"
+      set -- ${ARGS[@]+"${ARGS[@]}"}
+      while (($#)); do
+        case $1 in
+          --no-binary) BACKUP_BINARY_OVERRIDE=no; shift ;;
+          --label) need_val $# "$1"; label=$2; shift 2 ;;
+          --output | -o) need_val $# "$1"; out=$2; shift 2 ;;
+          *) die "unknown option for backup: $1" ;;
+        esac
+      done
+      take_lock
+      select_instance
+      [[ -n ${BACKUP_BINARY_OVERRIDE:-} ]] && BACKUP_BINARY=$BACKUP_BINARY_OVERRIDE
+      info "Creating backup of '$INSTANCE'"
+      f=$(do_backup "$label")
+      if [[ -n $out ]]; then mkdir -p "$out"; cp -p "$f" "$out/"; f="$out/${f##*/}"; fi
+      ok "Backup saved: $f ($(du -h "$f" | cut -f1))"
+      echo "$f"
+      ;;
+    list | ls)
+      select_instance
+      local f
+      printf '%-48s %8s  %s\n' FILE SIZE N8N
+      while IFS= read -r f; do
+        [[ -n $f ]] || continue
+        printf '%-48s %8s  %s\n' "${f##*/}" "$(du -h "$f" | cut -f1)" "$(backup_info_get "$f" n8n_version)"
+      done < <(list_backups)
+      echo "Folder: $I_DIR/backups"
+      ;;
+    prune)
+      take_lock
+      select_instance
+      prune_backups "${1:-$BACKUP_KEEP}"
+      ;;
+    schedule)
+      local when=${1:-} keep=""
+      [[ $when =~ ^(daily|weekly|off)$ ]] || die "usage: n8nctl backup schedule daily|weekly|off [--keep N]"
+      shift
+      normalize_args "$@"
+      set -- ${ARGS[@]+"${ARGS[@]}"}
+      while (($#)); do
+        case $1 in
+          --keep) need_val $# "$1"; keep=$2; shift 2 ;;
+          *) die "unknown option: $1" ;;
+        esac
+      done
+      take_lock
+      select_instance
+      BACKUP_SCHEDULE=$when
+      [[ -n $keep ]] && BACKUP_KEEP=$keep
+      save_conf
+      ok "Backups: $BACKUP_SCHEDULE, keeping the newest $BACKUP_KEEP"
+      ;;
+    restore) cmd_restore "$@" ;;
+    *) die "usage: n8nctl backup [create|list|prune|schedule|restore]" ;;
+  esac
+}
+
+cmd_restore() {
+  local file=${1:-} was=0 bver
+  [[ -n $file ]] || die "usage: n8nctl restore <backup.tar.gz | name from 'n8nctl backup list'>"
+  take_lock
+  select_instance
+  [[ -f $file ]] || file="$I_DIR/backups/$file"
+  [[ -f $file ]] || die "backup not found: $1"
+  bver=$(backup_info_get "$file" n8n_version)
+  [[ -n $bver ]] || die "$file is not an n8nctl backup"
+  info "Backup: ${file##*/} — n8n $bver, made $(backup_info_get "$file" created)"
+  confirm "Replace the current data of '$INSTANCE' with this backup? (a safety backup is taken first)" || die "cancelled"
+  step "Safety backup"
+  local safety
+  safety=$(do_backup pre-restore)
+  ok "$safety"
+  is_running && was=1
+  stop_instance
+  step "Restoring"
+  restore_archive "$file"
+  if [[ -n $RESTORED_VERSION ]] && ! ver_ge "$VERSION" "$RESTORED_VERSION"; then
+    warn "The backup comes from a newer n8n ($RESTORED_VERSION) — switching to that version"
+    resolve_target "$RESTORED_VERSION" "$METHOD" "$CHANNEL"
+    install_release
+    PREV_VERSION=$VERSION
+    VERSION=$RESTORED_VERSION
+    link_release "$VERSION"
+  fi
+  save_conf
+  render_env
+  ok "Data restored (the replaced data is kept in $I_DIR/data/.n8n.before-restore)"
+  if ((was)) || [[ $AUTOSTART == yes ]]; then start_and_wait 300 || true; fi
+  log_event "restored ${file##*/}"
+}
+
+# --- config -----------------------------------------------------------------
+setting_var() {
+  case $1 in
+    domain) echo DOMAIN ;;
+    docroot) echo DOCROOT ;;
+    proxy) echo PROXY ;;
+    port) echo PORT ;;
+    memory | memory-mb) echo MEMORY_MB ;;
+    concurrency) echo CONCURRENCY ;;
+    timezone | tz) echo TIMEZONE ;;
+    profile) echo PROFILE ;;
+    prune-hours) echo PRUNE_HOURS ;;
+    autostart) echo AUTOSTART ;;
+    health-restart) echo HEALTH_RESTART ;;
+    backup-schedule) echo BACKUP_SCHEDULE ;;
+    backup-keep) echo BACKUP_KEEP ;;
+    backup-binary) echo BACKUP_BINARY ;;
+    log-max-mb) echo LOG_MAX_MB ;;
+    log-keep) echo LOG_KEEP ;;
+    channel) echo CHANNEL ;;
+    method) echo METHOD ;;
+    node) echo NODE ;;
+    *) return 1 ;;
+  esac
+}
+
+SETTING_NAMES=(domain docroot proxy port memory concurrency timezone profile prune-hours autostart
+  health-restart backup-schedule backup-keep backup-binary log-max-mb log-keep channel method node)
+
+validate_setting() {
+  local var=$1 v=$2
+  case $var in
+    DOMAIN) [[ $v =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "invalid domain: $v" ;;
+    DOCROOT) [[ $v == /* ]] || die "docroot must be an absolute path" ;;
+    PROXY) [[ $v =~ ^(htaccess|apache|none)$ ]] || die "proxy: htaccess, apache or none" ;;
+    PORT) [[ $v == auto || ($v =~ ^[0-9]+$ && $v -ge 1024 && $v -le 65000) ]] || die "port: a number 1024-65000, or auto" ;;
+    MEMORY_MB) [[ $v =~ ^[0-9]+$ && $v -ge 256 ]] || die "memory: MB, at least 256" ;;
+    CONCURRENCY | PRUNE_HOURS | BACKUP_KEEP | LOG_MAX_MB | LOG_KEEP)
+      [[ $v =~ ^[0-9]+$ && $v -ge 1 ]] || die "${var,,}: a positive number" ;;
+    TIMEZONE) [[ ! -d /usr/share/zoneinfo || -e /usr/share/zoneinfo/$v ]] || die "unknown timezone: $v" ;;
+    PROFILE) [[ $v =~ ^(strict|standard|open)$ ]] || die "profile: strict, standard or open" ;;
+    AUTOSTART | HEALTH_RESTART | BACKUP_BINARY) [[ $v =~ ^(yes|no)$ ]] || die "${var,,}: yes or no" ;;
+    BACKUP_SCHEDULE) [[ $v =~ ^(daily|weekly|off)$ ]] || die "backup-schedule: daily, weekly or off" ;;
+    CHANNEL) [[ $v =~ ^(stable|beta)$ ]] || die "channel: stable or beta" ;;
+    METHOD) [[ $v =~ ^(auto|bundle|npm)$ ]] || die "method: auto, bundle or npm" ;;
+    NODE) [[ $v == auto || -x $v ]] || die "node: auto or the path to a node binary" ;;
+  esac
+}
+
+MANAGED_ENV="N8N_PORT N8N_HOST N8N_USER_FOLDER N8N_ENCRYPTION_KEY N8N_LISTEN_ADDRESS N8N_RUNNERS_BROKER_PORT N8N_RUNNERS_BROKER_LISTEN_ADDRESS"
+
+mask() { if [[ $1 =~ (PASS|SECRET|TOKEN|KEY) ]] && [[ -n $2 ]]; then echo "••••••••"; else echo "$2"; fi; }
+
+cmd_config() {
+  local sub=${1:-list}
+  shift || true
+  case $sub in
+    list | show)
+      select_instance
+      if ((JSON)); then
+        local first=1 n var
+        printf '{'
+        for n in "${SETTING_NAMES[@]}"; do
+          var=$(setting_var "$n")
+          ((first)) || printf ','
+          first=0
+          printf '%s:%s' "$(jstr "$n")" "$(jstr "${!var-}")"
+        done
+        printf '}\n'
+        return 0
+      fi
+      printf '%sSettings%s  (n8nctl config set <key>=<value>)\n' "$C_BOLD" "$C_RESET"
+      local n var
+      for n in "${SETTING_NAMES[@]}"; do
+        var=$(setting_var "$n")
+        printf '  %-16s %s\n' "$n" "${!var-}"
+      done
+      printf '\n%sCustom n8n variables%s  (%s)\n' "$C_BOLD" "$C_RESET" "$I_DIR/custom.env"
+      local line k v any=0
+      while IFS= read -r line; do
+        [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        k=${BASH_REMATCH[2]} v=${BASH_REMATCH[3]}
+        printf '  %-34s %s\n' "$k" "$(mask "$k" "$v")"
+        any=1
+      done <"$I_DIR/custom.env"
+      ((any)) || echo "  (none)"
+      echo
+      ;;
+    get)
+      [[ -n ${1:-} ]] || die "usage: n8nctl config get <key>"
+      select_instance
+      local var
+      if var=$(setting_var "$1"); then echo "${!var-}"
+      else
+        ( load_env_files; v=${!1-}; [[ -n ${!1+x} ]] || exit 1; echo "$v" ) || die "$1 is not set"
+      fi
+      ;;
+    set | unset)
+      (($#)) || die "usage: n8nctl config $sub KEY=value [KEY=value ...] [--no-restart]"
+      local restart=1 pair k v var changed_proxy=0 changed=0 old_domain old_docroot
+      take_lock
+      select_instance
+      old_domain=$DOMAIN old_docroot=$DOCROOT
+      NODE_EXE=${NODE_EXE:-$(find_node 18 99 || true)}
+      for pair in "$@"; do
+        [[ $pair == --no-restart ]] && { restart=0; continue; }
+        if [[ $sub == set ]]; then
+          [[ $pair == *=* ]] || die "expected KEY=value, got: $pair"
+          k=${pair%%=*} v=${pair#*=}
+        else
+          k=$pair v=""
+        fi
+        if var=$(setting_var "$k"); then
+          [[ $sub == unset ]] && die "'$k' cannot be unset; set another value instead"
+          [[ $var == DOMAIN ]] && v=${v,,}
+          validate_setting "$var" "$v"
+          if [[ $var == PORT ]]; then
+            if [[ $v == auto ]]; then pick_ports
+            else
+              port_free "$v" && port_free $((v + 1)) || die "port $v or $((v + 1)) is in use"
+              PORT=$v BROKER_PORT=$((v + 1))
+            fi
+            changed_proxy=1
+          else
+            printf -v "$var" '%s' "$v"
+          fi
+          [[ $var =~ ^(DOMAIN|DOCROOT|PROXY)$ ]] && changed_proxy=1
+          [[ $var == NODE && $v != auto ]] && NODE_EXE=$v
+          ok "$k = ${!var}"
+        else
+          [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "unknown setting '$k'. Settings: ${SETTING_NAMES[*]} — or an n8n variable in CAPITALS"
+          [[ $k =~ ^[A-Z0-9_]+$ ]] || die "unknown setting '$k'. Settings: ${SETTING_NAMES[*]}"
+          [[ " $MANAGED_ENV " == *" $k "* ]] && die "$k is managed by n8nctl (use: config set domain=… / port=…)"
+          if [[ $sub == set ]]; then env_file_set "$I_DIR/custom.env" "$k" "$v"; ok "$k set in custom.env"
+          else env_file_unset "$I_DIR/custom.env" "$k"; ok "$k removed from custom.env"; fi
+        fi
+        changed=1
+      done
+      ((changed)) || return 0
+      if [[ $DOMAIN != "$old_domain" && $DOCROOT == "$old_docroot" ]]; then DOCROOT=""; fi
+      if [[ $PROXY != none && ($DOMAIN != "$old_domain" || -z $DOCROOT) ]]; then ensure_domain; fi
+      save_conf
+      render_env
+      if ((changed_proxy)); then
+        if [[ $DOCROOT != "$old_docroot" && -n $old_docroot ]]; then htaccess_remove "$old_docroot"; fi
+        proxy_apply
+      fi
+      if ((restart)) && is_running; then
+        info "Restarting n8n to apply the changes"
+        stop_instance
+        start_and_wait 300 || true
+      elif ((!restart)); then
+        info "Not restarted — apply later with: n8nctl restart"
+      fi
+      ;;
+    edit)
+      select_instance
+      "${EDITOR:-${VISUAL:-nano}}" "$I_DIR/custom.env"
+      if confirm "Restart n8n now to apply?"; then take_lock; stop_instance; start_and_wait 300 || true; fi
+      ;;
+    path) select_instance; echo "$I_DIR" ;;
+    *) die "usage: n8nctl config [list|get|set|unset|edit|path]" ;;
+  esac
+}
+
+cmd_proxy() {
+  local sub=${1:-show}
+  select_instance
+  case $sub in
+    show)
+      case $PROXY in
+        htaccess) echo "# $DOCROOT/.htaccess"; htaccess_block ;;
+        apache) apache_snippet ;;
+        none) echo "# Proxy is managed by you. Send https://$DOMAIN/ to http://127.0.0.1:$PORT (websockets optional; push uses SSE)." ;;
+      esac
+      ;;
+    apply) take_lock; proxy_apply; ok "Proxy configuration written ($PROXY)" ;;
+    remove) take_lock; htaccess_remove; ok "n8n block removed from $DOCROOT/.htaccess" ;;
+    test)
+      [[ -n $DOCROOT ]] || die "document root unknown"
+      info "Testing whether Apache may proxy from .htaccess on $DOMAIN …"
+      if proxy_probe "$DOMAIN" "$DOCROOT"; then ok "Proxy rules work on this host"
+      else err "Proxy test failed: the host blocks [P] rules, DNS does not point here, or the domain has no SSL yet"; return 1; fi
+      local code
+      code=$(public_code "$DOMAIN")
+      explain_public_code "$code"
+      ;;
+    *) die "usage: n8nctl proxy [show|apply|remove|test]" ;;
+  esac
+}
+
+cmd_doctor() {
+  local domain="" docroot="" fails=0 warns=0 g a t p v n list miss=() fm fino lim avail
+  normalize_args "$@"
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  while (($#)); do
+    case $1 in
+      -d | --domain) need_val $# "$1"; domain=$2; shift 2 ;;
+      --docroot) need_val $# "$1"; docroot=$2; shift 2 ;;
+      *) die "unknown option for doctor: $1" ;;
+    esac
+  done
+  chk() {
+    local s=$1 label=$2 detail=${3:-} icon color
+    case $s in
+      PASS) icon="✔" color=$C_GREEN ;;
+      WARN) icon="!" color=$C_YELLOW; warns=$((warns + 1)) ;;
+      FAIL) icon="✖" color=$C_RED; fails=$((fails + 1)) ;;
+      *) icon="•" color=$C_BLUE ;;
+    esac
+    printf '  %s%s%s %-20s %s\n' "$color" "$icon" "$C_RESET" "$label" "$detail"
+  }
+  printf '\n%sn8nctl doctor%s — can this account run n8n?\n\n' "$C_BOLD" "$C_RESET"
+
+  [[ $(uname -s) == Linux ]] && chk PASS "Operating system" "$(uname -sr)" || chk FAIL "Operating system" "$(uname -s) — Linux required"
+  case $(node_arch) in
+    x64) chk PASS "CPU" "x86_64 (prebuilt bundles available)" ;;
+    arm64) chk WARN "CPU" "arm64 — installs with --method npm (slower)" ;;
+    *) chk FAIL "CPU" "$(uname -m) is not supported" ;;
+  esac
+  g=$(glibc_version)
+  if ver_ge "$g" 2.28; then chk PASS "glibc" "$g"; else chk FAIL "glibc" "$g — 2.28+ needed (EL8/AlmaLinux 8 or newer)"; fi
+  for t in curl tar gzip; do have "$t" || miss+=("$t"); done
+  ((${#miss[@]})) && chk FAIL "Tools" "missing: ${miss[*]}" || chk PASS "Tools" "curl, tar, gzip"
+  miss=()
+  for t in crontab flock setsid; do have "$t" || miss+=("$t"); done
+  ((${#miss[@]})) && chk WARN "Process tools" "missing: ${miss[*]} (watchdog/locking limited)" || chk PASS "Process tools" "crontab, flock, setsid"
+  if have uapi; then chk PASS "cPanel" "UAPI available (user $(id -un))"; else chk WARN "cPanel" "uapi not found — use --docroot or --proxy none"; fi
+  [[ $(id -u) -eq 0 ]] && chk WARN "User" "running as root — install as the cPanel user instead"
+
+  list=""
+  while IFS= read -r p; do
+    v=$(node_version_of "$p")
+    list+="${list:+, }$v"
+  done < <(node_candidates)
+  if [[ -n $list ]]; then chk PASS "Node.js" "$list"; else chk WARN "Node.js" "none found — n8nctl will download it (~30 MB)"; fi
+  NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+
+  for t in "https://github.com" "$NODEJS_DIST/" "$NPM_REGISTRY/n8n"; do
+    if curl -fsS -o /dev/null -m 10 -I "$t" 2>/dev/null || curl -fsS -o /dev/null -m 10 -r 0-0 "$t" 2>/dev/null; then
+      chk PASS "Internet" "${t#https://}"
+    else
+      chk FAIL "Internet" "${t#https://} unreachable"
+    fi
+  done
+
+  avail=$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2{print $4}') || true
+  read -r fm fino <<<"$(cpanel_quota)"
+  [[ $fm != - ]] && avail=$fm
+  if [[ $avail =~ ^[0-9]+$ ]]; then
+    if ((avail >= 2500)); then chk PASS "Disk" "$avail MB free"; elif ((avail >= 1500)); then chk WARN "Disk" "$avail MB free (2.5 GB recommended)"; else chk FAIL "Disk" "$avail MB free (2.5 GB recommended)"; fi
+  fi
+  if [[ $fino != - ]]; then
+    if ((fino >= 250000)); then chk PASS "Inodes" "$fino files left"; else chk FAIL "Inodes" "$fino files left (about 250,000 needed)"; fi
+  fi
+  lim=""
+  if [[ -r /sys/fs/cgroup/memory.max ]]; then lim=$(cat /sys/fs/cgroup/memory.max)
+  elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then lim=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes); fi
+  if [[ $lim =~ ^[0-9]+$ ]] && ((lim < 1 << 50)); then
+    lim=$((lim / 1048576))
+    if ((lim >= 1024)); then chk PASS "Memory limit" "$lim MB"; else chk WARN "Memory limit" "$lim MB — n8n needs about 600 MB, 1 GB recommended"; fi
+  else
+    chk INFO "Memory limit" "not visible (n8n uses ~400–700 MB)"
+  fi
+  n=$(ulimit -u 2>/dev/null || echo unlimited)
+  if [[ $n == unlimited ]] || ((n >= 60)); then chk PASS "Process limit" "$n"; else chk WARN "Process limit" "$n — n8n uses ~25 threads/processes"; fi
+
+  if [[ -z $domain && -n $(list_instances) ]]; then
+    local inst
+    for inst in $(list_instances); do
+      set_instance "$inst"
+      load_conf
+      NODE_EXE=$(node_for_instance 2>/dev/null) || NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+      printf '\n%sInstance %s%s (%s)\n' "$C_BOLD" "$inst" "$C_RESET" "$DOMAIN"
+      if is_running; then chk PASS "n8n process" "running (pid $(read_pid))"; else chk FAIL "n8n process" "not running ($(state_of))"; fi
+      if health_ok; then chk PASS "Local health" "127.0.0.1:$PORT/healthz"; else chk FAIL "Local health" "no answer on 127.0.0.1:$PORT"; fi
+      a=$(public_code "$DOMAIN")
+      [[ $a == 200 ]] && chk PASS "Public URL" "https://$DOMAIN/ → 200" || chk FAIL "Public URL" "https://$DOMAIN/ → HTTP $a"
+      cron_installed && chk PASS "Watchdog" "cron installed" || chk WARN "Watchdog" "cron entry missing — run: n8nctl repair"
+      if [[ $a != 200 && $PROXY == htaccess && -d $DOCROOT ]]; then
+        if proxy_probe "$DOMAIN" "$DOCROOT"; then chk PASS "Proxy test" ".htaccess [P] rules work"; else chk FAIL "Proxy test" "Apache refuses proxy rules from .htaccess (ask the host to allow mod_proxy)"; fi
+      fi
+    done
+  elif [[ -n $domain ]]; then
+    printf '\n%sDomain %s%s\n' "$C_BOLD" "$domain" "$C_RESET"
+    if [[ -z $docroot ]] && have uapi && [[ -n $NODE_EXE ]]; then
+      docroot=$(uapi --output=json DomainInfo single_domain_data domain="$domain" 2>/dev/null | node_json 'j.result.data.documentroot' 2>/dev/null) || docroot=""
+    fi
+    if [[ -z $docroot ]]; then
+      chk WARN "Document root" "unknown (domain not in this account yet?) — proxy test skipped"
+    elif [[ -z $NODE_EXE ]]; then
+      chk WARN "Proxy test" "skipped (needs Node.js)"
+    else
+      chk PASS "Document root" "$docroot"
+      if proxy_probe "$domain" "$docroot"; then chk PASS "Proxy test" "Apache can forward $domain to a local port"
+      else chk FAIL "Proxy test" "forwarding failed — host blocks [P] rules, or DNS/SSL for $domain not ready"; fi
+    fi
+  else
+    printf '\n  %sTip: n8nctl doctor --domain n8n.example.com also tests the web proxy for that domain.%s\n' "$C_DIM" "$C_RESET"
+  fi
+
+  echo
+  if ((fails)); then printf '%s%d problem(s)%s, %d warning(s)\n\n' "$C_RED" "$fails" "$C_RESET" "$warns"; DIED=1; return 1; fi
+  printf '%sReady%s — %d warning(s)\n\n' "$C_GREEN" "$C_RESET" "$warns"
+}
+
+cmd_uninstall() {
+  local purge=0 no_backup=0 bk="" dest answer
+  for a in "$@"; do
+    case $a in
+      --purge) purge=1 ;;
+      --no-backup) no_backup=1 ;;
+      *) die "unknown option for uninstall: $a" ;;
+    esac
+  done
+  select_instance
+  if ((purge)); then
+    warn "This permanently deletes instance '$INSTANCE' ($DOMAIN): workflows, credentials, executions and backups."
+    if ((!ASSUME_YES)); then
+      ((TTY_OK)) || die "refusing to purge without a terminal; add --yes to confirm"
+      ask answer "Type the instance name '$INSTANCE' to confirm" ""
+      [[ $answer == "$INSTANCE" ]] || die "cancelled"
+    fi
+  else
+    confirm "Uninstall instance '$INSTANCE' ($DOMAIN)? Data is kept in $N8NCTL_HOME/removed/" || die "cancelled"
+  fi
+  take_lock
+  mkdir -p "$I_DIR/run"
+  touch "$I_DIR/run/manual-stop"
+  stop_instance
+  if ((!purge && !no_backup)) && [[ -d $I_DIR/data/.n8n || $DB == postgres ]]; then
+    bk=$(do_backup final) && ok "Final backup: $bk"
+  fi
+  [[ -n $DOCROOT ]] && htaccess_remove
+  if ((purge)); then
+    drop_postgres_managed
+    rm -rf "$I_DIR"
+    ok "Instance '$INSTANCE' deleted"
+  else
+    dest="$N8NCTL_HOME/removed/$INSTANCE-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$N8NCTL_HOME/removed"
+    rm -f "$I_DIR/current"
+    mv "$I_DIR" "$dest"
+    ok "Instance '$INSTANCE' removed. Its data and backups are in $dest"
+    [[ $DB == postgres && $DB_MANAGED == yes ]] && info "The PostgreSQL database $DB_NAME was kept (delete it in cPanel when no longer needed)"
+  fi
+  log_event "uninstalled (purge=$purge)"
+  prune_releases >/dev/null 2>&1 || true
+  if [[ -z $(list_instances) ]]; then
+    cron_remove
+    info "No instances left — watchdog removed. To remove n8nctl too: rm -rf $N8NCTL_HOME ~/bin/n8nctl"
+  fi
+}
+
+cmd_n8n() {
+  select_instance
+  local node
+  local rc=0
+  node=$(node_for_instance) || exit 1
+  (
+    exec 9>&-
+    cd "$I_DIR"
+    load_env_files
+    export PATH="${node%/*}:$PATH"
+    exec "$node" "$I_DIR/current/node_modules/n8n/bin/n8n" "$@"
+  ) || rc=$?
+  ((rc == 0)) || DIED=1
+  return "$rc"
+}
+
+cmd_export() {
+  local dir=${1:-}
+  select_instance
+  dir=${dir:-$HOME/n8n-export-$INSTANCE-$(date +%Y%m%d-%H%M%S)}
+  mkdir -p "$dir/workflows" "$dir/credentials"
+  info "Exporting workflows and credentials (credentials stay encrypted)"
+  cmd_n8n export:workflow --backup --output="$dir/workflows/" >/dev/null
+  cmd_n8n export:credentials --backup --output="$dir/credentials/" >/dev/null
+  ok "Exported to $dir ($(find "$dir/workflows" -type f | wc -l | tr -d ' ') workflows, $(find "$dir/credentials" -type f | wc -l | tr -d ' ') credentials)"
+}
+
+cmd_import() {
+  local dir=${1:-}
+  [[ -d $dir ]] || die "usage: n8nctl import <folder made by n8nctl export>"
+  select_instance
+  if [[ -d $dir/credentials ]] && compgen -G "$dir/credentials/*" >/dev/null; then
+    cmd_n8n import:credentials --separate --input="$dir/credentials/"
+  fi
+  if [[ -d $dir/workflows ]] && compgen -G "$dir/workflows/*" >/dev/null; then
+    cmd_n8n import:workflow --separate --input="$dir/workflows/"
+  fi
+  ok "Imported from $dir (credentials from another n8n need the same encryption key)"
+}
+
+cmd_reset_owner() {
+  select_instance
+  warn "This removes the owner account and all users' logins (workflows stay). You will set up a new owner in the browser."
+  confirm "Reset user management of '$INSTANCE'?" || die "cancelled"
+  take_lock
+  stop_instance
+  cmd_n8n user-management:reset
+  start_and_wait 300 || true
+  ok "Open https://$DOMAIN/ to create a new owner account"
+}
+
+cmd_versions() {
+  local stable beta bstable="" bbeta="" n
+  NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+  stable=$(npm_dist_tag stable) || true
+  beta=$(npm_dist_tag beta) || true
+  bstable=$( { fetch "$GH_DL/channels/stable.json" 2>/dev/null | json_get version; } || true)
+  bbeta=$( { fetch "$GH_DL/channels/beta.json" 2>/dev/null | json_get version; } || true)
+  printf '%sn8n on npm%s      stable %s · beta %s\n' "$C_BOLD" "$C_RESET" "${stable:-?}" "${beta:-?}"
+  printf '%sPrebuilt bundles%s stable %s · beta %s  (%s)\n' "$C_BOLD" "$C_RESET" "${bstable:-none}" "${bbeta:-none}" "$N8NCTL_REPO"
+  if [[ -n $NODE_EXE ]]; then
+    local tags
+    tags=$(fetch "https://api.github.com/repos/$N8NCTL_REPO/releases?per_page=40" 2>/dev/null |
+      node_json 'j.map(r => r.tag_name).filter(t => t.startsWith("n8n-")).map(t => t.slice(4)).slice(0, 15).join("  ")' 2>/dev/null) || tags=""
+    [[ -n $tags ]] && printf '%sRecent bundles%s   %s\n' "$C_BOLD" "$C_RESET" "$tags"
+  fi
+  printf '%sOn this server%s  ' "$C_BOLD" "$C_RESET"
+  for n in "$RELEASES_DIR"/*/; do n=${n%/}; printf '%s ' "${n##*/}"; done
+  echo
+  for n in $(list_instances); do (set_instance "$n"; load_conf; printf '  %-12s runs %s\n' "$n" "$VERSION"); done
+}
+
+cmd_releases() {
+  case ${1:-list} in
+    list)
+      local d used
+      used=$(releases_in_use)
+      for d in "$RELEASES_DIR"/*/; do
+        d=${d%/}
+        printf '%-14s %-7s %6s MB  %s\n' "${d##*/}" "$(cat "$d/.method" 2>/dev/null || echo ?)" "$(dir_mb "$d")" \
+          "$(grep -qxF "${d##*/}" <<<"$used" && echo "in use" || echo "unused")"
+      done
+      ;;
+    prune) take_lock; prune_releases ;;
+    *) die "usage: n8nctl releases [list|prune]" ;;
+  esac
+}
+
+cmd_self_update() {
+  local base="https://github.com/$N8NCTL_REPO/releases/latest/download" tmp sum new
+  mkdir -p "$TMP_DIR" "$BIN_DIR"
+  tmp="$TMP_DIR/n8nctl.new"
+  info "Downloading the latest n8nctl from $N8NCTL_REPO"
+  fetch "$base/n8nctl" >"$tmp" || die "download failed"
+  sum=$(fetch "$base/n8nctl.sha256" | awk '{print $1}') || die "checksum download failed"
+  [[ $(sha256_of "$tmp") == "$sum" ]] || { rm -f "$tmp"; die "checksum mismatch"; }
+  new=$(sed -n 's/^N8NCTL_VERSION="\(.*\)"/\1/p' "$tmp" | head -n1)
+  bash -n "$tmp" || die "downloaded script is not valid"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$SELF_BIN"
+  ok "n8nctl $N8NCTL_VERSION → $new"
+}
+
+cmd_cron() {
+  mkdir -p "$RUN_DIR"
+  exec 9>"$RUN_DIR/n8nctl.lock"
+  if have flock; then flock -n 9 || exit 0; fi
+  LOCK_HELD=1
+  QUIET=1
+  local n
+  if [[ -f $LOG_DIR/n8nctl.log ]] && (($(wc -c <"$LOG_DIR/n8nctl.log") > 2097152)); then
+    mv -f "$LOG_DIR/n8nctl.log" "$LOG_DIR/n8nctl.log.1"
+  fi
+  for n in $(list_instances); do
+    (set_instance "$n"; load_conf; NODE_EXE=$(node_for_instance 2>/dev/null) || NODE_EXE=""; watchdog_instance) ||
+      log_event "watchdog error in instance $n"
+  done
+}
+
+# =============================================================================
+#  Help
+# =============================================================================
+help_install() {
+  cat <<'EOF'
+Usage: n8nctl install --domain n8n.example.com [options]
+
+Where
+  -d, --domain NAME        domain or subdomain for n8n (subdomains are created automatically)
+  -i, --instance NAME      install another n8n next to the first (default: "default")
+      --docroot DIR        document root, when not on cPanel
+      --proxy MODE         htaccess (default), apache (root include, websockets) or none
+      --port N             local port (default: chosen automatically)
+
+What
+      --version X.Y.Z      n8n version (default: newest stable)
+      --channel C          stable (default) or beta
+      --method M           auto (default), bundle (prebuilt download) or npm (build on the server)
+      --node PATH          use this Node.js binary instead of auto-detecting
+
+Database
+      --db sqlite|postgres sqlite (default) or postgres (created via cPanel when no --db-host)
+      --db-host H --db-port P --db-name N --db-user U --db-pass S   external PostgreSQL
+
+Tuning
+      --memory MB          Node.js heap for n8n (default 512)
+      --concurrency N      parallel production executions (default 5)
+      --timezone TZ        e.g. Europe/Berlin (default: server timezone)
+      --profile P          Code node security: strict | standard (default) | open
+      --prune-hours H      keep execution history this long (default 168 = 7 days)
+      --backup S           daily (default), weekly or off
+      --backup-keep N      backups to keep (default 7)
+
+Other
+      --no-start           configure only
+      --no-cron            no watchdog cron entry
+  -y, --yes                no questions
+EOF
+}
+
+help_main() {
+  cat <<EOF
+${C_BOLD}n8nctl $N8NCTL_VERSION${C_RESET} — n8n on cPanel and shared hosting, no root needed
+
+${C_BOLD}Setup${C_RESET}
+  doctor [--domain D]          check this account (and test the web proxy for D)
+  install --domain D [opts]    install n8n (see: n8nctl install --help)
+  repair                       rewrite config, proxy and cron; re-download missing files
+  uninstall [--purge]          remove an instance (data kept unless --purge)
+
+${C_BOLD}Run${C_RESET}
+  status [--deep] [--json]     state, health, memory, version, backups
+  list                         all instances on this account
+  start | stop | restart       control n8n (stop also pauses the watchdog)
+  enable | disable             turn autostart on or off
+  logs [-f] [-n N] [--watchdog]
+
+${C_BOLD}Versions${C_RESET}
+  update [VERSION|beta]        update with automatic backup and rollback on failure
+  rollback [--restore-data]    go back to the previous version
+  versions                     available and installed versions
+  releases [list|prune]        downloaded n8n releases on disk
+
+${C_BOLD}Data${C_RESET}
+  backup [--no-binary] [-o DIR]       create a backup now
+  backup list | prune [N]             list or trim backups
+  backup schedule daily|weekly|off [--keep N]
+  restore FILE                        restore a backup (a safety backup is taken first)
+  export [DIR] | import DIR           workflows + credentials as JSON files
+
+${C_BOLD}Configure${C_RESET}
+  config list                         settings and custom n8n variables
+  config set key=value ...            e.g. memory=1024 domain=flows.example.com profile=strict
+  config set N8N_VAR=value ...        any n8n environment variable (stored in custom.env)
+  config unset N8N_VAR | edit | get KEY
+  proxy show | apply | remove | test
+
+${C_BOLD}Tools${C_RESET}
+  n8n <args>                   run the n8n CLI with this instance's settings
+  reset-owner                  reset the owner login
+  self-update                  update n8nctl itself
+
+${C_BOLD}Global options${C_RESET}  -i NAME (instance)  -y (yes)  -q (quiet)  --json  --no-color
+Files: $N8NCTL_HOME
+EOF
+}
+
+# =============================================================================
+#  Main
+# =============================================================================
+main() {
+  local cmd="" passthrough=0
+  local -a rest=()
+  while (($#)); do
+    if ((passthrough)); then rest+=("$1"); shift; continue; fi
+    case $1 in
+      -i | --instance) [[ $# -ge 2 ]] || die "$1 needs a name"; INSTANCE=$2; shift 2 ;;
+      --instance=*) INSTANCE=${1#*=}; shift ;;
+      -y | --yes) ASSUME_YES=1; shift ;;
+      -q | --quiet) QUIET=1; shift ;;
+      --json) JSON=1; shift ;;
+      --no-color) NO_COLOR=1; setup_colors; shift ;;
+      -v | --version) [[ -z $cmd ]] && cmd=version || rest+=("$1"); shift ;;
+      -h | --help) if [[ -z $cmd ]]; then cmd=help; else rest+=("$1"); fi; shift ;;
+      *)
+        if [[ -z $cmd ]]; then
+          cmd=$1
+          [[ $cmd == n8n ]] && passthrough=1
+        else
+          rest+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
+  set -- ${rest[@]+"${rest[@]}"}
+
+  case $cmd in
+    install) cmd_install "$@" ;;
+    doctor | check) cmd_doctor "$@" ;;
+    repair) cmd_repair "$@" ;;
+    status | st) cmd_status "$@" ;;
+    list | ls) cmd_list "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    enable) cmd_enable "$@" ;;
+    disable) cmd_disable "$@" ;;
+    logs | log) cmd_logs "$@" ;;
+    update | upgrade) cmd_update "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    backup | backups) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
+    config | cfg) cmd_config "$@" ;;
+    proxy) cmd_proxy "$@" ;;
+    export) cmd_export "$@" ;;
+    import) cmd_import "$@" ;;
+    n8n) cmd_n8n "$@" ;;
+    reset-owner) cmd_reset_owner "$@" ;;
+    versions) cmd_versions "$@" ;;
+    releases) cmd_releases "$@" ;;
+    uninstall | remove) cmd_uninstall "$@" ;;
+    self-update) cmd_self_update "$@" ;;
+    cron | watchdog) cmd_cron "$@" ;;
+    version) echo "n8nctl $N8NCTL_VERSION" ;;
+    help | "") help_main ;;
+    *) die "unknown command '$cmd' — see: n8nctl help" ;;
+  esac
+}
+
+# allow `source n8nctl` in tests without running anything
+if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then main "$@"; fi

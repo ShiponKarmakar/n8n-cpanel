@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# A stand-in for cPanel's `uapi` used by tests/integration.sh.
+# State lives in $FAKE_CPANEL_DIR/subs as lines of "domain|docroot".
+state="${FAKE_CPANEL_DIR:?}"
+mkdir -p "$state"
+touch "$state/subs"
+[[ ${1:-} == --output=json ]] && shift
+mod=${1:-} fn=${2:-}
+shift 2 || true
+
+arg() {
+  local k=$1 a
+  shift
+  for a in "$@"; do
+    if [[ $a == "$k="* ]]; then echo "${a#*=}"; return; fi
+  done
+}
+ok_json() { printf '{"apiversion":3,"func":"%s","module":"%s","result":{"status":1,"errors":null,"messages":null,"data":%s}}\n' "$fn" "$mod" "$1"; }
+err_json() { printf '{"apiversion":3,"func":"%s","module":"%s","result":{"status":0,"errors":["%s"],"data":null}}\n' "$fn" "$mod" "$1"; }
+
+case "$mod $fn" in
+  "DomainInfo list_domains")
+    subs=$(awk -F'|' '{printf "%s\"%s\"", (NR>1 ? "," : ""), $1}' "$state/subs")
+    ok_json "{\"main_domain\":\"example.test\",\"addon_domains\":[\"shop.test\"],\"parked_domains\":[\"alias.test\"],\"sub_domains\":[$subs]}"
+    ;;
+  "DomainInfo single_domain_data")
+    d=$(arg domain "$@")
+    case $d in
+      example.test) root="$HOME/public_html" ;;
+      shop.test) root="$HOME/shop.test" ;;
+      *) root=$(awk -F'|' -v d="$d" '$1==d{print $2}' "$state/subs") ;;
+    esac
+    if [[ -n $root ]]; then ok_json "{\"domain\":\"$d\",\"documentroot\":\"$root\",\"ip\":\"127.0.0.1\",\"type\":\"sub_domain\"}"
+    else err_json "The domain $d does not exist."; fi
+    ;;
+  "SubDomain addsubdomain")
+    sub=$(arg domain "$@") rootd=$(arg rootdomain "$@") dir=$(arg dir "$@")
+    full="$sub.$rootd"
+    if grep -q "^$full|" "$state/subs"; then err_json "The subdomain $full already exists."
+    else
+      mkdir -p "$HOME/$dir"
+      echo "$full|$HOME/$dir" >>"$state/subs"
+      ok_json null
+    fi
+    ;;
+  "Quota get_quota_info")
+    ok_json '{"megabyte_limit":"10240.00","megabytes_used":"120.50","megabytes_remain":"10119.50","inode_limit":600000,"inodes_used":1200,"under_quota_overall":1}'
+    ;;
+  "SSL start_autossl_check") ok_json null ;;
+  *) err_json "fake uapi: $mod::$fn is not implemented" ;;
+esac
