@@ -1,0 +1,37 @@
+name: Release n8nctl
+
+# Push a tag like v0.2.0 (matching N8NCTL_VERSION in n8nctl) to publish
+# n8nctl + install.sh with checksums. This release is marked "latest", so
+#   https://github.com/<owner>/<repo>/releases/latest/download/install.sh
+# always serves the newest installer.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version
+        run: |
+          v=$(sed -n 's/^N8NCTL_VERSION="\(.*\)"/\1/p' n8nctl)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match N8NCTL_VERSION=$v"; exit 1; }
+      - name: Lint
+        run: shellcheck -S warning n8nctl install.sh bundle/build.sh
+      - name: Stamp repository
+        run: |
+          mkdir dist
+          for f in n8nctl install.sh; do
+            sed "s#ShiponKarmakar/n8n-cpanel#${GITHUB_REPOSITORY}#g" "$f" > "dist/$f"
+            chmod 755 "dist/$f"
+            (cd dist && sha256sum "$f" > "$f.sha256")
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "n8nctl $GITHUB_REF_NAME" --generate-notes --latest

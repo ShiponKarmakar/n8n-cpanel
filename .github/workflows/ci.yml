@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      e2e:
+        description: "Also run the full install test (5–15 min)"
+        type: boolean
+        default: false
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n n8nctl && bash -n install.sh && bash -n bundle/build.sh
+      - run: shellcheck -S warning n8nctl install.sh bundle/build.sh tests/*.sh
+      - run: bash tests/unit.sh
+      - run: bash tests/integration.sh
+
+  e2e:
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e
+    runs-on: ubuntu-latest
+    container: almalinux:9
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf -y -q install procps-ng util-linux cronie findutils tar gzip which
+      - name: Install, operate and uninstall n8n (npm method, no cPanel)
+        run: bash tests/e2e.sh
