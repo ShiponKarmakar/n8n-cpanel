@@ -19,6 +19,7 @@ jobs:
       - run: bash -n n8nctl && bash -n install.sh && bash -n bundle/build.sh
       - run: shellcheck -S warning n8nctl install.sh bundle/build.sh tests/*.sh
       - run: bash tests/unit.sh
+      - run: python3 tests/wizard.py
       - run: bash tests/integration.sh
 
   e2e:

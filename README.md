@@ -6,7 +6,7 @@ Install and run [n8n](https://n8n.io) on **cPanel and other shared Linux hosting
 curl -fsSL https://github.com/ShiponKarmakar/n8n-cpanel/releases/latest/download/install.sh | bash
 ```
 
-Run it in **cPanel → Advanced → Terminal**, or over SSH as your cPanel user. It asks for a domain, then:
+Run it in **cPanel → Advanced → Terminal**, or over SSH as your cPanel user. It asks for a web address (press Enter for recommended settings, or choose Custom), then:
 
 1. creates the subdomain in cPanel,
 2. downloads a prebuilt, checksum-verified n8n,
@@ -236,6 +236,7 @@ Environment variables:
 
 ```bash
 bash tests/unit.sh                                   # pure functions, no network
+python3 tests/wizard.py                              # the install questions, in a real terminal (pty)
 bash tests/integration.sh                            # full lifecycle against a fake n8n + fake cPanel, ~1 min, no network
 shellcheck -S warning n8nctl install.sh bundle/build.sh tests/*.sh
 bash tests/e2e.sh                                    # real n8n on a Linux box/container, 5–15 min

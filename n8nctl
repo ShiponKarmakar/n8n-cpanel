@@ -18,7 +18,7 @@ if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); 
   exit 1
 fi
 
-N8NCTL_VERSION="1.0.2"
+N8NCTL_VERSION="1.0.3"
 N8NCTL_REPO="${N8NCTL_REPO:-ShiponKarmakar/n8n-cpanel}"
 N8NCTL_HOME="${N8NCTL_HOME:-$HOME/n8n-stack}"
 GH_DL="${N8NCTL_DOWNLOAD_BASE:-https://github.com/$N8NCTL_REPO/releases/download}"
@@ -76,7 +76,7 @@ log_event() {
   printf '%s [%s] %s\n' "$(date '+%F %T')" "${INSTANCE:-global}" "$*" >>"$LOG_DIR/n8nctl.log" 2>/dev/null || true
 }
 
-TTY_OK=0
+TTY_OK=0 TTY_EOF=0
 if [[ -e /dev/tty ]] && (: </dev/tty) 2>/dev/null; then TTY_OK=1; fi
 
 # ask VAR "question" "default"  — reads from the terminal even under `curl | bash`
@@ -84,8 +84,54 @@ ask() {
   local __var=$1 __q=$2 __def=${3:-} __ans=""
   if ((ASSUME_YES || !TTY_OK)); then printf -v "$__var" '%s' "$__def"; return 0; fi
   printf '%s?%s %s%s: ' "$C_CYAN" "$C_RESET" "$__q" "${__def:+ [$__def]}" >/dev/tty
-  IFS= read -r __ans </dev/tty || __ans=""
+  IFS= read -r __ans </dev/tty || { __ans="" TTY_EOF=1; }
+  __ans=${__ans%$'\r'}
   printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+
+tty_say() { printf '%s\n' "$*" >/dev/tty; }
+tty_row() { printf '  %-14s %s\n' "$1" "$2" >/dev/tty; }
+
+# menu VAR "question" DEFAULT "value|Label|description"…  — numbered choice; Enter takes the default.
+# The number, the value or the label are all accepted. An unknown answer asks again.
+menu() {
+  local __mv=$1 __mq=$2 __md=$3 __item __rest __a="" __n=0 __dn=0 __width=0 __mark
+  local -a __vals=() __labels=() __descs=()
+  shift 3
+  for __item in "$@"; do
+    __vals+=("${__item%%|*}")
+    __rest=${__item#*|}
+    __labels+=("${__rest%%|*}")
+    __descs+=("${__rest#*|}")
+    __n=$((__n + 1))
+    if [[ ${__item%%|*} == "$__md" ]]; then __dn=$__n; fi
+    __rest=${__rest%%|*}
+    if ((${#__rest} > __width)); then __width=${#__rest}; fi
+  done
+  # a default that is not in the list (given on the command line) becomes an extra choice
+  if ((__dn == 0)); then
+    __vals+=("$__md") __labels+=("$__md") __descs+=("from the command line")
+    __n=$((__n + 1)) __dn=$__n
+  fi
+  if ((ASSUME_YES || !TTY_OK)); then printf -v "$__mv" '%s' "$__md"; return 0; fi
+  printf '\n%s%s%s\n' "$C_BOLD" "$__mq" "$C_RESET" >/dev/tty
+  local __i
+  for ((__i = 1; __i <= __n; __i++)); do
+    __mark=""
+    if ((__i == __dn)); then __mark="$C_GREEN ← press Enter$C_RESET"; fi
+    printf '  %s%d%s  %-*s  %s%s%s%s\n' "$C_CYAN" "$__i" "$C_RESET" "$__width" "${__labels[__i - 1]}" \
+      "$C_DIM" "${__descs[__i - 1]}" "$C_RESET" "$__mark" >/dev/tty
+  done
+  while :; do
+    ask __a "Type 1-$__n" "$__dn"
+    for ((__i = 1; __i <= __n; __i++)); do
+      if [[ $__a == "$__i" || ${__a,,} == "${__vals[__i - 1],,}" || ${__a,,} == "${__labels[__i - 1],,}" ]]; then
+        printf -v "$__mv" '%s' "${__vals[__i - 1]}"
+        return 0
+      fi
+    done
+    printf '  %sPlease type a number from 1 to %d, or press Enter for %d.%s\n' "$C_YELLOW" "$__n" "$__dn" "$C_RESET" >/dev/tty
+  done
 }
 
 confirm() {
@@ -1407,6 +1453,106 @@ install_self() {
   fi
 }
 
+clean_domain() {
+  local d=${1,,}
+  d=${d//[[:space:]]/}
+  d=${d#http://}
+  d=${d#https://}
+  printf '%s' "${d%%/*}"
+}
+valid_domain() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
+
+# install_wizard — the questions shown when `install` runs without --domain.
+# Reads and sets the caller's variables: domain db profile memory backup.
+install_wizard() {
+  local main="" setup=quick answer plan="" again=0
+  if have uapi; then main=$( { uapi --output=json DomainInfo list_domains 2>/dev/null | json_get main_domain; } || true); fi
+  NODE_EXE=$(find_node 18 99 2>/dev/null) || NODE_EXE=""
+  plan=$(account_memory_mb) || plan=""
+
+  tty_say ""
+  tty_say "${C_BOLD}Let's set up n8n${C_RESET} ${C_DIM}(n8nctl $N8NCTL_VERSION)${C_RESET}"
+  tty_say "${C_DIM}Press Enter to accept the marked answer. Ctrl+C cancels.${C_RESET}"
+
+  while :; do
+    tty_say ""
+    tty_say "${C_BOLD}Which web address should n8n use?${C_RESET}"
+    tty_say "${C_DIM}  A subdomain that doesn't exist yet is created for you.${C_RESET}"
+    while :; do
+      ask answer "Web address" "${domain:-${main:+n8n.$main}}"
+      answer=$(clean_domain "$answer")
+      valid_domain "$answer" && break
+      tty_say "  ${C_YELLOW}That doesn't look like a web address. Example: n8n.${main:-example.com}${C_RESET}"
+      ((TTY_EOF)) && die "cancelled"
+    done
+    domain=$answer
+
+    menu setup "How do you want to set it up?" "$setup" \
+      "quick|Quick|recommended settings, no more questions" \
+      "custom|Custom|choose database, security, memory and backups"
+
+    if [[ $setup == custom ]]; then
+      menu db "Where should n8n store its data?" "$db" \
+        "sqlite|SQLite|simple, nothing to manage, right for most people" \
+        "postgres|PostgreSQL|for many workflows running at once"
+      menu profile "What may code inside your workflows do?" "$profile" \
+        "strict|Locked down|plain JavaScript plus the crypto module" \
+        "standard|Balanced|common safe modules, no access to server commands" \
+        "open|Everything|can also run server commands; only if you trust every user"
+      menu memory "How much memory may n8n use?" "$memory" \
+        "512|512 MB|light use" \
+        "1024|1 GB|regular use, larger workflows" \
+        "2048|2 GB|heavy use, big files" \
+        "other|Other|type an amount"
+      if [[ $memory == other ]]; then
+        while :; do
+          ask memory "Memory in MB (256 or more)" "512"
+          [[ $memory =~ ^[0-9]{3,6}$ ]] && ((10#$memory >= 256)) && break
+          tty_say "  ${C_YELLOW}Please type a number of at least 256, for example 768.${C_RESET}"
+        done
+        memory=$((10#$memory))
+      fi
+      if [[ -n $plan ]] && ((memory >= plan)); then
+        tty_say "  ${C_YELLOW}Your hosting plan allows $plan MB in total, so the server may stop n8n at this setting.${C_RESET}"
+      fi
+      menu backup "Back up n8n automatically?" "$backup" \
+        "daily|Every day|keeps the last $keep" \
+        "weekly|Every week|keeps the last $keep" \
+        "off|No|you make backups yourself"
+    fi
+
+    tty_say ""
+    tty_say "${C_BOLD}Ready to install${C_RESET}"
+    tty_say ""
+    tty_row "Web address" "https://$domain"
+    case $db in postgres) tty_row "Data" "PostgreSQL" ;; *) tty_row "Data" "SQLite" ;; esac
+    case $profile in
+      strict) tty_row "Workflow code" "Locked down" ;;
+      open) tty_row "Workflow code" "Everything allowed" ;;
+      *) tty_row "Workflow code" "Balanced" ;;
+    esac
+    tty_row "Memory" "$memory MB"
+    case $backup in
+      off) tty_row "Backups" "Off" ;;
+      *) tty_row "Backups" "${backup^}, last $keep kept" ;;
+    esac
+    tty_say ""
+    tty_say "${C_DIM}  Everything except the data storage can be changed later (n8nctl config).${C_RESET}"
+
+    answer=install
+    menu answer "Install n8n now?" "install" \
+      "install|Yes, install|" \
+      "change|Change answers|" \
+      "cancel|Cancel|"
+    case $answer in
+      install) break ;;
+      cancel) DIED=1; tty_say "Nothing was installed."; exit 1 ;;
+    esac
+    again=$((again + 1))
+    ((again < 20)) || die "cancelled"
+  done
+}
+
 cmd_install() {
   local domain="" version="" channel=stable method=auto db=sqlite memory=512 tz="" profile=standard
   local proxy=htaccess docroot="" port="" prune=168 backup=daily keep=7 concurrency=5
@@ -1453,23 +1599,12 @@ cmd_install() {
   [[ -f $I_CONF ]] && die "instance '$INSTANCE' is already installed. Use 'n8nctl repair', 'n8nctl update' or install another with -i NAME."
 
   if [[ -z $domain ]] && ((TTY_OK && !ASSUME_YES)); then
-    local main=""
-    if have uapi; then main=$( { uapi --output=json DomainInfo list_domains 2>/dev/null | json_get main_domain; } || true); fi
-    echo >/dev/tty
-    printf '%sn8nctl %s%s — install n8n on this hosting account\n\n' "$C_BOLD" "$N8NCTL_VERSION" "$C_RESET" >/dev/tty
-    ask domain "Domain for n8n (a subdomain is created if needed)" "${main:+n8n.$main}"
-    ask db "Database — sqlite (simple) or postgres (larger workloads)" "$db"
-    ask profile "Code node security — strict, standard or open" "$profile"
-    ask memory "Memory limit for n8n in MB" "$memory"
-    ask backup "Automatic backups — daily, weekly or off" "$backup"
+    install_wizard
   fi
   [[ -n $domain ]] || die "--domain is required, e.g. n8nctl install --domain n8n.example.com"
 
-  domain=${domain,,}
-  domain=${domain#http://}
-  domain=${domain#https://}
-  domain=${domain%%/*}
-  [[ $domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "invalid domain: $domain"
+  domain=$(clean_domain "$domain")
+  valid_domain "$domain" || die "invalid domain: $domain"
   [[ $db =~ ^(sqlite|postgres)$ ]] || die "--db must be sqlite or postgres"
   [[ $method =~ ^(auto|bundle|npm)$ ]] || die "--method must be auto, bundle or npm"
   [[ $channel =~ ^(stable|beta)$ ]] || die "--channel must be stable or beta"
