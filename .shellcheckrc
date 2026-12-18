@@ -1,0 +1,3 @@
+# Settings are read and written by name (save_conf, render_env), which older
+# shellcheck releases report as unused variables.
+disable=SC2034
