@@ -73,6 +73,15 @@ if (cmd === 'start') {
   console.log(`fake n8n ${VERSION} listening on ${process.env.N8N_PORT}`);
 } else if (cmd.startsWith('export:')) {
   const out = arg('output');
+  if (process.env.FAKE_EXPORT === 'fail') {
+    console.error('database is locked');
+    process.exit(1);
+  }
+  // like real n8n: nothing to export is an error
+  if (process.env.FAKE_EXPORT === 'no-credentials' && cmd === 'export:credentials') {
+    console.error('No credentials found with specified filters');
+    process.exit(1);
+  }
   fs.mkdirSync(out, { recursive: true });
   fs.writeFileSync(path.join(out, 'one.json'), JSON.stringify({ kind: cmd, version: VERSION }));
 } else {

@@ -2371,14 +2371,22 @@ cmd_n8n() {
   return "$rc"
 }
 
+# export_kind workflow|credentials DIR — n8n exits with an error when there is nothing to export; that is fine here
+export_kind() {
+  local out
+  if out=$( (cmd_n8n "export:$1" --backup --output="$2") 2>&1); then return 0; fi
+  if grep -qiE 'No (workflows|credentials) found' <<<"$out"; then return 0; fi
+  printf '%s\n' "$out" | tail -n 15 >&2
+  die "n8n could not export its ${1%s}s"
+}
 cmd_export() {
   local dir=${1:-}
   select_instance
   dir=${dir:-$HOME/n8n-export-$INSTANCE-$(date +%Y%m%d-%H%M%S)}
   mkdir -p "$dir/workflows" "$dir/credentials"
   info "Exporting workflows and credentials (credentials stay encrypted)"
-  cmd_n8n export:workflow --backup --output="$dir/workflows/" >/dev/null
-  cmd_n8n export:credentials --backup --output="$dir/credentials/" >/dev/null
+  export_kind workflow "$dir/workflows/"
+  export_kind credentials "$dir/credentials/"
   ok "Exported to $dir ($(find "$dir/workflows" -type f | wc -l | tr -d ' ') workflows, $(find "$dir/credentials" -type f | wc -l | tr -d ' ') credentials)"
 }
 

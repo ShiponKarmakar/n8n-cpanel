@@ -280,6 +280,8 @@ section "tools"
 "${CTL[@]}" export "$SANDBOX/export" >/dev/null 2>&1
 check "export wrote workflows" test -f "$SANDBOX/export/workflows/one.json"
 check "export wrote credentials" test -f "$SANDBOX/export/credentials/one.json"
+check "export works without any credentials" env FAKE_EXPORT=no-credentials "${CTL[@]}" export "$SANDBOX/export2"
+check "a real export error is still reported" bash -c '! FAKE_EXPORT=fail "$@" export "$0"' "$SANDBOX/export3" "${CTL[@]}"
 check "n8n passthrough returns its exit code" "${CTL[@]}" n8n some:command
 check "proxy show prints the block" bash -c '"$@" proxy show | grep -q "RewriteRule"' _ "${CTL[@]}"
 check "releases prune drops unused 1.1.0+" bash -c '"$@" releases prune >/dev/null 2>&1; [[ ! -d $0/releases/1.2.0 ]]' "$STACK" "${CTL[@]}"
