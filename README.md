@@ -217,7 +217,7 @@ cron (every minute): n8nctl cron → start if down · restart if not answering �
 2. **Actions → n8n bundles → Run workflow.** This builds the prebuilt n8n bundles and the `channels` release. After that it runs every 6 hours and only builds new n8n versions.
 3. Tag a release so `releases/latest/download/install.sh` exists:
    ```bash
-   git tag v0.1.0 && git push --tags
+   git tag v1.0.0 && git push --tags
    ```
    The tag must match `N8NCTL_VERSION` in `n8nctl`.
 4. Optional: **Actions → CI → Run workflow** with *e2e* to run a full install/backup/watchdog/uninstall test in a container.

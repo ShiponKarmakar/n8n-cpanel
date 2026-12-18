@@ -7,7 +7,7 @@
 #    curl -fsSL https://github.com/ShiponKarmakar/n8n-cpanel/releases/latest/download/install.sh | bash -s -- --domain n8n.example.com
 #
 #  Environment:
-#    N8NCTL_REF=v0.1.0   install a specific n8nctl release (default: latest)
+#    N8NCTL_REF=v1.0.0   install a specific n8nctl release (default: latest)
 #    N8NCTL_REF=main     use the development branch (no checksum — testing only)
 #    N8NCTL_HOME=...     install location (default: ~/n8n-stack)
 # -----------------------------------------------------------------------------
