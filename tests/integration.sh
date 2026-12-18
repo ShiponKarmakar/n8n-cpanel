@@ -237,7 +237,7 @@ section "npm fallback (no prebuilt bundle)"
 NB="$SANDBOX/nodebin"
 mkdir -p "$NB" "$SANDBOX/registry/n8n"
 ln -s "$(command -v node)" "$NB/node"
-for v in 1.4.0 1.5.0; do echo '{"name":"n8n","engines":{"node":">=18 <=99"}}' >"$SANDBOX/registry/n8n/$v"; done
+for v in 1.4.0 1.5.0 1.6.0; do echo '{"name":"n8n","engines":{"node":">=18 <=99"}}' >"$SANDBOX/registry/n8n/$v"; done
 cat >"$NB/npm" <<EOF
 #!/bin/bash
 # fake npm: 1.5.0 is killed by the "server", everything else installs the fake n8n
@@ -247,7 +247,8 @@ case "\$*" in
   install*)
     mkdir -p node_modules/n8n/bin node_modules/sqlite3 node_modules/typescript/lib
     sed -e "s/@VERSION@/1.4.0/" -e "s/@MODE@/ok/" "$ROOT/tests/fixtures/fake-n8n.js" >node_modules/n8n/bin/n8n
-    touch node_modules/n8n/a.js node_modules/n8n/a.js.map node_modules/n8n/a.d.ts node_modules/typescript/lib/lib.d.ts ;;
+    touch node_modules/n8n/a.js node_modules/n8n/a.js.map node_modules/n8n/a.d.ts node_modules/typescript/lib/lib.d.ts
+    case "\$*" in *n8n@1.6.0*) mkdir node_modules/isolated-vm; echo 'throw new Error("GLIBCXX not found")' >node_modules/isolated-vm/index.js ;; esac ;;
   "run install") touch built ;;
 esac
 EOF
@@ -268,6 +269,10 @@ check "killed npm: explains the memory limit" grep -q "does not have enough memo
 check "killed npm: no raw bash noise or crash message" bash -c '! grep -qE "Killed|stopped unexpectedly" "$1"' _ "$SANDBOX/killed.txt"
 check "killed npm: shows the account limit" grep -q "limit: 768 MB" "$SANDBOX/killed.txt"
 check "killed npm: no half-installed release" bash -c '[[ ! -e $1/1.5.0 && ! -e $1/1.5.0.partial ]]' _ "$STACK/releases"
+limited 60 "${CTL[@]}" -i badvm install --domain badvm.example.test --version 1.6.0 --node "$NB/node" -y </dev/null >"$SANDBOX/badvm.txt" 2>&1
+check "unloadable required module: install fails" bash -c '[[ $1 -ne 0 ]]' _ "$?"
+check "unloadable required module: explained" grep -q "isolated-vm module needs newer" "$SANDBOX/badvm.txt"
+check "unloadable required module: nothing left behind" bash -c '[[ ! -e $1/1.6.0 && ! -e $1/1.6.0.partial ]]' _ "$STACK/releases"
 limited 60 "${CTL[@]}" -i npm uninstall --purge -y </dev/null >/dev/null 2>&1
 unset N8NCTL_NPM_REGISTRY
 

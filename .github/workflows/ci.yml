@@ -24,10 +24,23 @@ jobs:
   e2e:
     if: github.event_name == 'workflow_dispatch' && inputs.e2e
     runs-on: ubuntu-latest
-    container: almalinux:9
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "almalinux:8", method: bundle }
+          - { image: "almalinux:9", method: bundle }
+          - { image: "almalinux:9", method: npm }
+    name: e2e ${{ matrix.method }} on ${{ matrix.image }}
+    container: ${{ matrix.image }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: dnf -y -q install procps-ng util-linux cronie findutils tar gzip which
-      - name: Install, operate and uninstall n8n (npm method, no cPanel)
+      - name: Compiler for the npm method
+        if: matrix.method == 'npm'
+        run: dnf -y -q install gcc-c++ make python3
+      - name: Install, operate and uninstall real n8n (no cPanel)
+        env:
+          E2E_METHOD: ${{ matrix.method }}
         run: bash tests/e2e.sh

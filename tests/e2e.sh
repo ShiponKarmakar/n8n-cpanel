@@ -25,9 +25,10 @@ rm -rf "$N8NCTL_HOME"
 say "doctor"
 bash "$ROOT/n8nctl" doctor || true
 
-say "install (bundle if published, else npm)"
-bash "$ROOT/n8nctl" install --domain n8n.example.test --proxy none --no-cron --memory 768 -y "${ROOT_FLAG[@]}"
+say "install (method: ${E2E_METHOD:-auto})"
+bash "$ROOT/n8nctl" install --domain n8n.example.test --proxy none --no-cron --memory 768 --method "${E2E_METHOD:-auto}" -y "${ROOT_FLAG[@]}"
 expect_state running
+[[ ${E2E_METHOD:-auto} == auto || $(cat "$N8NCTL_HOME"/releases/*/.method) == "$E2E_METHOD" ]]
 
 say "config"
 "$CTL" config set N8N_LOG_LEVEL=debug memory=1024

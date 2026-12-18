@@ -18,7 +18,7 @@ if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); 
   exit 1
 fi
 
-N8NCTL_VERSION="1.0.1"
+N8NCTL_VERSION="1.0.2"
 N8NCTL_REPO="${N8NCTL_REPO:-ShiponKarmakar/n8n-cpanel}"
 N8NCTL_HOME="${N8NCTL_HOME:-$HOME/n8n-stack}"
 GH_DL="${N8NCTL_DOWNLOAD_BASE:-https://github.com/$N8NCTL_REPO/releases/download}"
@@ -520,11 +520,22 @@ npm_install_release() {
     (cd "$dir/node_modules/@confluentinc/kafka-javascript" && PATH="$dir/node_modules/.bin:$path" node-pre-gyp install) >>"$log" 2>&1 ||
       warn "The Kafka node will not work on this server (no ready-made binary)"
   fi
-  if [[ -d $dir/node_modules/isolated-vm ]] && ! "$node" -e 'require(process.argv[1])' "$dir/node_modules/isolated-vm" >>"$log" 2>&1; then
-    warn "The isolated-vm module does not load on this server (glibc $(glibc_version)); some n8n features may not work"
+  # n8n does not start without isolated-vm; its ready-made binary needs newer system libraries than EL8/EL9 have
+  if [[ -d $dir/node_modules/isolated-vm ]] && ! module_loads "$node" "$dir/node_modules/isolated-vm" "$log"; then
+    info "Compiling the isolated-vm module"
+    (cd "$dir/node_modules/isolated-vm" && PATH=$path npm_config_cache="$CACHE_DIR/npm" "$npm" run install) >>"$log" 2>&1 || true
+    if ! module_loads "$node" "$dir/node_modules/isolated-vm" "$log"; then
+      rm -rf "$dir"
+      err "n8n $ver cannot be built on this server: its isolated-vm module needs newer system libraries or a C++ compiler."
+      info "Install a version that has a prebuilt bundle instead: https://github.com/$N8NCTL_REPO/releases"
+      info "Full log: $log"
+      exit 1
+    fi
   fi
   trim_release "$dir"
 }
+
+module_loads() { "$1" -e 'require(process.argv[1])' "$2" >>"$3" 2>&1; }
 
 # trim_release DIR — drop source maps and type definitions: half of all files, never used at runtime
 trim_release() {
@@ -1007,7 +1018,8 @@ is_running() {
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   if [[ -r /proc/$pid/cmdline ]]; then
-    [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *n8n* ]] || return 1
+    # the process can vanish between the two checks
+    [[ $({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) == *n8n* ]] || return 1
   fi
   return 0
 }
