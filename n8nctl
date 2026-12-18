@@ -1737,7 +1737,7 @@ cmd_status() {
   printf '  %-11s %s%s · Node.js %s\n' "Version" "$VERSION" "${PREV_VERSION:+ (previous $PREV_VERSION)}" "$node_v"
   printf '  %-11s %s (task broker %s) · proxy %s\n' "Port" "$PORT" "$BROKER_PORT" "$PROXY"
   printf '  %-11s %s\n' "Database" "$DB${DB_NAME:+ ($DB_NAME)}"
-  printf '  %-11s %s / limit %s MB · profile %s\n' "Memory" "${rss:+$rss MB}${rss:-—}" "$MEMORY_MB" "$PROFILE"
+  printf '  %-11s %s / limit %s MB · profile %s\n' "Memory" "$([[ -n $rss ]] && echo "$rss MB" || echo —)" "$MEMORY_MB" "$PROFILE"
   printf '  %-11s %s (%s MB)\n' "Data" "$I_DIR/data" "$(dir_mb "$I_DIR/data")"
   if [[ -n $last ]]; then
     printf '  %-11s %s · last %s ago · schedule %s\n' "Backups" "$nbk" "$(human_age $(($(now) - $(stat -c %Y "$last" 2>/dev/null || now))))" "$BACKUP_SCHEDULE"
