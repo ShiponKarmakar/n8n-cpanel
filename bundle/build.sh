@@ -60,12 +60,17 @@ fi
 # --- toolchain -----------------------------------------------------------------
 if command -v dnf >/dev/null && [[ $(id -u) -eq 0 ]]; then
   log "Installing build tools"
-  dnf -y -q install tar gzip xz python3 make findutils binutils which \
+  dnf -y -q install tar gzip xz python39 make findutils binutils which \
     gcc-toolset-12-gcc gcc-toolset-12-gcc-c++ >/dev/null
 fi
 if [[ -f /opt/rh/gcc-toolset-12/enable ]]; then
   # shellcheck disable=SC1091
   set +u; source /opt/rh/gcc-toolset-12/enable; set -u
+fi
+# node-gyp needs Python 3.8+; EL8's default is 3.6
+if command -v python3.9 >/dev/null; then
+  PYTHON=$(command -v python3.9)
+  export PYTHON npm_config_python="$PYTHON"
 fi
 
 WORK=$(mktemp -d /tmp/n8n-bundle.XXXXXX)
@@ -130,16 +135,28 @@ for major in $NODES; do
   npm install "n8n@$VERSION" --omit=dev --no-audit --no-fund --loglevel=error
 
   log "Compiling native modules from source (glibc $(ldd --version | head -n1 | grep -oE '[0-9.]+$'))"
-  mapfile -t natives < <(find node_modules -name binding.gyp -not -path '*/test/*' -printf '%h\n' |
-    while read -r d; do node -p "require('./$d/package.json').name" 2>/dev/null || true; done | sort -u)
-  # A module that cannot be compiled keeps its prebuilt binary; the check below still guards it.
-  for pkg in ${natives[@]+"${natives[@]}"}; do
-    if npm rebuild "$pkg" --build-from-source --loglevel=error >"$WORK/rebuild.log" 2>&1; then
-      log "  compiled $pkg"
-    else
-      log "  kept prebuilt $pkg (source build failed)"
+  # n8n cannot run without these; every other native module only serves single nodes.
+  for pkg in sqlite3 isolated-vm; do
+    [[ -d node_modules/$pkg ]] || continue
+    rm -rf "node_modules/$pkg/prebuilds" "node_modules/$pkg/build"
+    npm rebuild "$pkg" --build-from-source --loglevel=error >"$WORK/rebuild.log" 2>&1 || true
+    if [[ -z $(find "node_modules/$pkg/build/Release" -maxdepth 1 -name '*.node' 2>/dev/null) ]]; then
+      tail -n 80 "$WORK/rebuild.log" >&2
+      fail "could not compile $pkg"
     fi
+    log "  compiled $pkg"
   done
+
+  log "Removing files n8n does not need at runtime"
+  before=$(find node_modules -type f | wc -l)
+  find node_modules -type f \( -name '*.map' -o \
+    \( \( -name '*.d.ts' -o -name '*.d.cts' -o -name '*.d.mts' \) -not -path '*/typescript/lib/*' \) \) -delete
+  # native binaries for other systems
+  find node_modules -type f -name '*.node' \
+    \( -name '*darwin*' -o -name '*win32*' -o -name '*arm64*' -o -name '*musl*' -o -path '*/prebuilds/darwin-*' \
+    -o -path '*/prebuilds/win32-*' -o -path '*/prebuilds/linux-arm64*' \) -delete
+  find node_modules -type d -name 'obj.target' -prune -exec rm -rf {} +
+  log "  $before → $(find node_modules -type f | wc -l) files"
 
   log "Checking glibc / libstdc++ requirements (max $GLIBC_MAX / $GLIBCXX_MAX)"
   newest() { { grep -oE "$1_[0-9]+\.[0-9]+(\.[0-9]+)?" || true; } | sed "s/$1_//" | sort -V | tail -n1; }
@@ -149,13 +166,18 @@ for major in $NODES; do
     syms=$(objdump -T "$f" 2>/dev/null || true)
     need=$(newest GLIBC <<<"$syms")
     needxx=$(newest GLIBCXX <<<"$syms")
-    if too_new "$need" "$GLIBC_MAX"; then echo "  $f needs glibc $need" >&2; bad=1; fi
-    if too_new "$needxx" "$GLIBCXX_MAX"; then echo "  $f needs libstdc++ GLIBCXX_$needxx" >&2; bad=1; fi
+    if too_new "$need" "$GLIBC_MAX" || too_new "$needxx" "$GLIBCXX_MAX"; then
+      case $f in
+        node_modules/sqlite3/* | node_modules/isolated-vm/*) echo "  $f needs glibc ${need:--} / GLIBCXX ${needxx:--}" >&2; bad=1 ;;
+        *) log "  optional: $f needs a newer system (glibc ${need:--} / GLIBCXX ${needxx:--})" ;;
+      esac
+    fi
   done < <(find node_modules -name '*.node' -type f)
-  ((bad == 0)) || fail "some native modules need newer system libraries than EL8 provides"
-
-  log "Pruning source maps"
-  find node_modules -type f -name '*.map' -delete
+  ((bad == 0)) || fail "a required native module needs newer system libraries than EL8 provides"
+  for pkg in sqlite3 isolated-vm; do
+    [[ -d node_modules/$pkg ]] || continue
+    node -e 'require(process.argv[1])' "$app/node_modules/$pkg" || fail "$pkg does not load"
+  done
 
   log "Smoke test"
   tmpdata=$(mktemp -d)
@@ -165,7 +187,7 @@ for major in $NODES; do
   pid=$!
   okay=0
   for _ in $(seq 1 90); do
-    if curl -fsS -o /dev/null http://127.0.0.1:5799/healthz 2>/dev/null; then okay=1; break; fi
+    if curl -fsS -o /dev/null http://127.0.0.1:5799/healthz/readiness 2>/dev/null; then okay=1; break; fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 2
   done

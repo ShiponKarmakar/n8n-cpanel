@@ -47,5 +47,6 @@ case "$mod $fn" in
     ok_json '{"megabyte_limit":"10240.00","megabytes_used":"120.50","megabytes_remain":"10119.50","inode_limit":600000,"inodes_used":1200,"under_quota_overall":1}'
     ;;
   "SSL start_autossl_check") ok_json null ;;
+  "ResourceUsage get_usages") ok_json '[{"id":"disk_usage","maximum":"1","usage":"0"},{"id":"lvememphy","description":"Physical Memory Usage","maximum":"805306368","usage":"0","formatter":"format_bytes"}]' ;;
   *) err_json "fake uapi: $mod::$fn is not implemented" ;;
 esac

@@ -18,7 +18,7 @@ if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); 
   exit 1
 fi
 
-N8NCTL_VERSION="1.0.0"
+N8NCTL_VERSION="1.0.1"
 N8NCTL_REPO="${N8NCTL_REPO:-ShiponKarmakar/n8n-cpanel}"
 N8NCTL_HOME="${N8NCTL_HOME:-$HOME/n8n-stack}"
 GH_DL="${N8NCTL_DOWNLOAD_BASE:-https://github.com/$N8NCTL_REPO/releases/download}"
@@ -459,9 +459,82 @@ space_check() {
   return 0
 }
 
+# account_memory_mb — the account's memory limit in MB, or nothing when the host does not show it
+account_memory_mb() {
+  local lim="" f
+  if have uapi && [[ -n $NODE_EXE ]]; then
+    # CloudLinux: physical memory limit of the account, in bytes
+    lim=$(uapi --output=json ResourceUsage get_usages 2>/dev/null |
+      node_json '(j.result.data.find(x => x.id === "lvememphy") || {}).maximum' 2>/dev/null) || lim=""
+  fi
+  if [[ ! $lim =~ ^[0-9]+$ ]]; then
+    for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+      if [[ -r $f ]]; then lim=$(cat "$f" 2>/dev/null) || lim=""; break; fi
+    done
+  fi
+  [[ $lim =~ ^[0-9]{1,15}$ ]] || return 0
+  if ((lim > 0)); then echo $((lim / 1048576)); fi
+}
+
+# npm_install_release VERSION DIR NODE NPM — build a release on this server, using as little memory as npm allows.
+# Install scripts are skipped (they would compile optional modules); the one n8n needs is fetched afterwards.
+npm_install_release() {
+  local ver=$1 dir=$2 node=$3 npm=$4 log="$LOG_DIR/npm-install-$1.log" mem rc=0
+  local path="${node%/*}:$PATH"
+  NODE_EXE=${NODE_EXE:-$node}
+  mem=$(account_memory_mb)
+  warn "No prebuilt bundle is used, so npm has to install n8n here (about 1 GB of memory, 300,000 files)"
+  if [[ -n $mem ]] && ((mem < 1024)); then
+    warn "This account is limited to $mem MB of memory — npm will probably be stopped by the server"
+  fi
+  info "Installing n8n $ver with npm — this takes 5–20 minutes on shared hosting"
+  mkdir -p "$dir" "$CACHE_DIR/npm"
+  printf '{"name":"n8n-release","private":true}\n' >"$dir/package.json"
+  # the outer 2>/dev/null hides bash's own "Killed" line; npm writes to the log
+  {
+    (cd "$dir" && PATH=$path npm_config_cache="$CACHE_DIR/npm" UV_THREADPOOL_SIZE=2 \
+      NODE_OPTIONS="--max-old-space-size=448 --max-semi-space-size=4" \
+      "$npm" install "n8n@$ver" --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error --maxsockets=4 >"$log" 2>&1) || rc=$?
+  } 2>/dev/null
+  if ((rc)); then
+    tail -n 25 "$log" >&2 || true
+    rm -rf "$dir" "$CACHE_DIR/npm/_cacache"
+    if ((rc == 137 || rc == 134)); then
+      err "The server stopped npm: this account does not have enough memory to build n8n${mem:+ (limit: $mem MB)}."
+      info "This is a hosting limit, not a problem with n8n. What works:"
+      info "  1. Install an n8n version that has a prebuilt bundle (no npm needed): n8nctl install --version X.Y.Z"
+      info "     Available versions: https://github.com/$N8NCTL_REPO/releases"
+      info "  2. Ask the host to raise the account's memory limit (PMEM) to 2 GB, then run the installer again"
+      exit 1
+    fi
+    die "npm install failed (exit code $rc) — full log: $log"
+  fi
+
+  info "Fetching native modules"
+  if ! (cd "$dir/node_modules/sqlite3" && PATH=$path npm_config_cache="$CACHE_DIR/npm" "$npm" run install) >>"$log" 2>&1; then
+    rm -rf "$dir"
+    die "could not install the SQLite module — full log: $log"
+  fi
+  # optional: only the Kafka node uses it; take the ready-made binary or go without
+  if [[ -d $dir/node_modules/@confluentinc/kafka-javascript ]]; then
+    (cd "$dir/node_modules/@confluentinc/kafka-javascript" && PATH="$dir/node_modules/.bin:$path" node-pre-gyp install) >>"$log" 2>&1 ||
+      warn "The Kafka node will not work on this server (no ready-made binary)"
+  fi
+  if [[ -d $dir/node_modules/isolated-vm ]] && ! "$node" -e 'require(process.argv[1])' "$dir/node_modules/isolated-vm" >>"$log" 2>&1; then
+    warn "The isolated-vm module does not load on this server (glibc $(glibc_version)); some n8n features may not work"
+  fi
+  trim_release "$dir"
+}
+
+# trim_release DIR — drop source maps and type definitions: half of all files, never used at runtime
+trim_release() {
+  find "$1/node_modules" -type f \( -name '*.map' -o \
+    \( \( -name '*.d.ts' -o -name '*.d.cts' -o -name '*.d.mts' \) -not -path '*/typescript/lib/*' \) \) -delete 2>/dev/null || true
+}
+
 # install_release — uses T_*; sets REL_NODE. Releases are shared by all instances.
 install_release() {
-  local ver=$T_VERSION dir="$RELEASES_DIR/$T_VERSION" node="" tgz range min max npm log
+  local ver=$T_VERSION dir="$RELEASES_DIR/$T_VERSION" node="" tgz range min max npm
   if [[ -f $dir/.complete ]]; then
     node=$(node_for_release "$ver") || true
     if [[ -n $node && -x $node ]]; then
@@ -492,17 +565,7 @@ install_release() {
     npm="${node%/*}/npm"
     [[ -x $npm ]] || die "npm not found next to $node"
     space_check 3000 300000
-    log="$LOG_DIR/npm-install-$ver.log"
-    info "Installing n8n $ver with npm — this takes 5–15 minutes on shared hosting"
-    mkdir -p "$dir.partial" "$CACHE_DIR/npm"
-    printf '{"name":"n8n-release","private":true}\n' >"$dir.partial/package.json"
-    if ! (cd "$dir.partial" && PATH="${node%/*}:$PATH" npm_config_cache="$CACHE_DIR/npm" \
-      NODE_OPTIONS=--max-old-space-size=1536 \
-      "$npm" install "n8n@$ver" --omit=dev --no-audit --no-fund --loglevel=error --maxsockets=4 >"$log" 2>&1); then
-      tail -n 25 "$log" >&2 || true
-      rm -rf "$dir.partial"
-      die "npm install failed — full log: $log"
-    fi
+    npm_install_release "$ver" "$dir.partial" "$node" "$npm"
     rm -rf "$CACHE_DIR/npm/_cacache" 2>/dev/null || true
   fi
 
@@ -2184,11 +2247,8 @@ cmd_doctor() {
   if [[ $fino != - ]]; then
     if ((fino >= 250000)); then chk PASS "Inodes" "$fino files left"; else chk FAIL "Inodes" "$fino files left (about 250,000 needed)"; fi
   fi
-  lim=""
-  if [[ -r /sys/fs/cgroup/memory.max ]]; then lim=$(cat /sys/fs/cgroup/memory.max)
-  elif [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then lim=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes); fi
-  if [[ $lim =~ ^[0-9]+$ ]] && ((lim < 1 << 50)); then
-    lim=$((lim / 1048576))
+  lim=$(account_memory_mb)
+  if [[ -n $lim ]]; then
     if ((lim >= 1024)); then chk PASS "Memory limit" "$lim MB"; else chk WARN "Memory limit" "$lim MB — n8n needs about 600 MB, 1 GB recommended"; fi
   else
     chk INFO "Memory limit" "not visible (n8n uses ~400–700 MB)"

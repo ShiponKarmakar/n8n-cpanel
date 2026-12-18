@@ -22,7 +22,7 @@ You get a working `https://n8n.yourdomain.com/` in about 3 minutes.
 | | |
 |---|---|
 | **One-line install** | Interactive wizard, or fully scripted with flags (`--domain … -y`). |
-| **No server-side `npm install`** | Downloads a prebuilt bundle built on AlmaLinux 8 (glibc 2.28), so it runs on every EL8+ / CloudLinux 8+ server. Falls back to npm automatically when needed. |
+| **No server-side `npm install`** | Downloads a prebuilt bundle built on AlmaLinux 8 (glibc 2.28), so it runs on every EL8+ / CloudLinux 8+ server. Falls back to npm when no bundle exists for that version; npm needs about 1 GB of memory, so small hosting plans should use a bundle. |
 | **Uses the host's Node.js** | Finds CloudLinux `alt-nodejs`, EasyApache `ea-nodejs`, nvm or system Node. If none fits, it downloads the official Node.js build and checks its checksum. |
 | **Watchdog** | One cron entry restarts n8n if it crashes or stops answering, and after a reboot. If n8n crashes 5 times in 15 minutes, the watchdog stops retrying instead of restarting forever. |
 | **Safe updates** | `n8nctl update` backs up first, switches versions instantly, waits for n8n to answer, and **rolls back automatically** (data included) if the new version fails. `n8nctl rollback` goes back manually. |

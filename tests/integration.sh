@@ -233,6 +233,44 @@ check "purge removed the instance" bash -c '[[ ! -e $1 ]]' _ "$STACK/instances/s
 check "first instance untouched" is "$(field state)" running
 check "watchdog kept for the remaining instance" grep -q 'n8nctl watchdog' "$FAKE_CRONTAB"
 
+section "npm fallback (no prebuilt bundle)"
+NB="$SANDBOX/nodebin"
+mkdir -p "$NB" "$SANDBOX/registry/n8n"
+ln -s "$(command -v node)" "$NB/node"
+for v in 1.4.0 1.5.0; do echo '{"name":"n8n","engines":{"node":">=18 <=99"}}' >"$SANDBOX/registry/n8n/$v"; done
+cat >"$NB/npm" <<EOF
+#!/bin/bash
+# fake npm: 1.5.0 is killed by the "server", everything else installs the fake n8n
+echo "\$* NODE_OPTIONS=\$NODE_OPTIONS" >>"$SANDBOX/npm-calls"
+case "\$*" in
+  *n8n@1.5.0*) kill -9 \$\$ ;;
+  install*)
+    mkdir -p node_modules/n8n/bin node_modules/sqlite3 node_modules/typescript/lib
+    sed -e "s/@VERSION@/1.4.0/" -e "s/@MODE@/ok/" "$ROOT/tests/fixtures/fake-n8n.js" >node_modules/n8n/bin/n8n
+    touch node_modules/n8n/a.js node_modules/n8n/a.js.map node_modules/n8n/a.d.ts node_modules/typescript/lib/lib.d.ts ;;
+  "run install") touch built ;;
+esac
+EOF
+chmod +x "$NB/npm"
+export N8NCTL_NPM_REGISTRY="file://$SANDBOX/registry"
+limited 120 "${CTL[@]}" -i npm install --domain npm.example.test --version 1.4.0 --node "$NB/node" -y </dev/null
+check "npm install exit code" is "$?" 0
+check "npm-installed n8n runs" is "$(field state -i npm)" running
+check "npm is told to skip scripts" grep -q -- '--ignore-scripts' "$SANDBOX/npm-calls"
+check "npm heap is limited" grep -q 'max-old-space-size=448' "$SANDBOX/npm-calls"
+NM="$STACK/releases/1.4.0/node_modules"
+check "SQLite module was set up" test -f "$NM/sqlite3/built"
+check "source maps and typings trimmed" bash -c '[[ -f $1/n8n/a.js && ! -e $1/n8n/a.js.map && ! -e $1/n8n/a.d.ts ]]' _ "$NM"
+check "TypeScript's own library files kept" test -f "$NM/typescript/lib/lib.d.ts"
+limited 60 "${CTL[@]}" -i killed install --domain killed.example.test --version 1.5.0 --node "$NB/node" -y </dev/null >"$SANDBOX/killed.txt" 2>&1
+check "killed npm: install fails" bash -c '[[ $1 -ne 0 ]]' _ "$?"
+check "killed npm: explains the memory limit" grep -q "does not have enough memory" "$SANDBOX/killed.txt"
+check "killed npm: no raw bash noise or crash message" bash -c '! grep -qE "Killed|stopped unexpectedly" "$1"' _ "$SANDBOX/killed.txt"
+check "killed npm: shows the account limit" grep -q "limit: 768 MB" "$SANDBOX/killed.txt"
+check "killed npm: no half-installed release" bash -c '[[ ! -e $1/1.5.0 && ! -e $1/1.5.0.partial ]]' _ "$STACK/releases"
+limited 60 "${CTL[@]}" -i npm uninstall --purge -y </dev/null >/dev/null 2>&1
+unset N8NCTL_NPM_REGISTRY
+
 section "tools"
 "${CTL[@]}" export "$SANDBOX/export" >/dev/null 2>&1
 check "export wrote workflows" test -f "$SANDBOX/export/workflows/one.json"
