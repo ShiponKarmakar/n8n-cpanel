@@ -32,7 +32,9 @@ jobs:
           - { image: "almalinux:8", method: bundle }
           - { image: "almalinux:9", method: bundle }
           - { image: "almalinux:9", method: npm }
-    name: e2e ${{ matrix.method }} on ${{ matrix.image }}
+          # update + rollback across real database migrations (bundle releases are never deleted)
+          - { image: "almalinux:9", method: bundle, from: "2.50.5" }
+    name: e2e ${{ matrix.method }} on ${{ matrix.image }} ${{ matrix.from && format('(update from {0})', matrix.from) || '' }}
     container: ${{ matrix.image }}
     timeout-minutes: 45
     steps:
@@ -44,4 +46,5 @@ jobs:
       - name: Install, operate and uninstall real n8n (no cPanel)
         env:
           E2E_METHOD: ${{ matrix.method }}
+          E2E_FROM: ${{ matrix.from }}
         run: bash tests/e2e.sh

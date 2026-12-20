@@ -47,6 +47,8 @@ jobs:
           set -euo pipefail
           stable=$(npm view n8n dist-tags.latest)
           beta=$(npm view n8n dist-tags.next 2>/dev/null || true)
+          # npm's "next" tag can lag behind "latest"; the beta channel must never be older than stable
+          if [ -z "$beta" ] || [ "$(printf '%s\n%s\n' "$stable" "$beta" | sort -V | tail -n1)" = "$stable" ]; then beta=$stable; fi
           echo "stable=$stable" >> "$GITHUB_OUTPUT"
           echo "beta=$beta" >> "$GITHUB_OUTPUT"
           list=${INPUT_VERSION:-"$stable $beta"}

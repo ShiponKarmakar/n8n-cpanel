@@ -40,7 +40,7 @@ You get a working `https://n8n.yourdomain.com/` in about 3 minutes.
 - **Linux x86_64** with **glibc 2.28+** (AlmaLinux / Rocky / CloudLinux 8 or 9, Ubuntu 20.04+). arm64 works with `--method npm`.
 - Terminal or SSH access for your cPanel user.
 - Apache that lets `.htaccess` proxy requests (`[P]` rules with mod_proxy). Most cPanel hosts allow this; `n8nctl doctor --domain …` tests it.
-- About **2.5 GB disk**, **250k inodes** and **1 GB RAM** (n8n uses 400–700 MB).
+- About **2.5 GB disk**, **150k inodes** (files) and **1 GB RAM** (n8n uses 400–700 MB).
 
 CentOS 7 / CloudLinux 7 (glibc 2.17) **cannot** run current n8n.
 

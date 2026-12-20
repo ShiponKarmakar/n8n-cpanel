@@ -18,7 +18,7 @@ if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); 
   exit 1
 fi
 
-N8NCTL_VERSION="1.0.3"
+N8NCTL_VERSION="1.0.4"
 N8NCTL_REPO="${N8NCTL_REPO:-ShiponKarmakar/n8n-cpanel}"
 N8NCTL_HOME="${N8NCTL_HOME:-$HOME/n8n-stack}"
 GH_DL="${N8NCTL_DOWNLOAD_BASE:-https://github.com/$N8NCTL_REPO/releases/download}"
@@ -124,6 +124,7 @@ menu() {
   done
   while :; do
     ask __a "Type 1-$__n" "$__dn"
+    if ((TTY_EOF)); then DIED=1; printf '\nCancelled.\n' >/dev/tty 2>/dev/null || true; exit 1; fi
     for ((__i = 1; __i <= __n; __i++)); do
       if [[ $__a == "$__i" || ${__a,,} == "${__vals[__i - 1],,}" || ${__a,,} == "${__labels[__i - 1],,}" ]]; then
         printf -v "$__mv" '%s' "${__vals[__i - 1]}"
@@ -605,7 +606,7 @@ install_release() {
 
   if [[ $T_METHOD == bundle ]]; then
     node=$(ensure_node "$T_NODE_MAJOR" "$T_NODE_MAJOR")
-    space_check 2500
+    space_check 2500 150000
     tgz="$TMP_DIR/n8n-$ver.tar.gz"
     info "Downloading n8n $ver prebuilt bundle ($(human_mb "$T_SIZE"))"
     download "$T_URL" "$tgz" || die "download failed: $T_URL"
@@ -1437,8 +1438,10 @@ install_self() {
   mkdir -p "$BIN_DIR"
   if ! grep -qs '^N8NCTL_VERSION=' "$SELF_PATH"; then
     # running from a pipe (curl | bash): fetch a copy to keep on disk
-    fetch "https://github.com/$N8NCTL_REPO/releases/latest/download/n8nctl" >"$SELF_BIN.tmp" ||
-      die "cannot download n8nctl — use the install.sh one-liner instead"
+    local base="https://github.com/$N8NCTL_REPO/releases/latest/download" sum
+    fetch "$base/n8nctl" >"$SELF_BIN.tmp" || die "cannot download n8nctl — use the install.sh one-liner instead"
+    sum=$(fetch "$base/n8nctl.sha256" | awk '{print $1}') || sum=""
+    [[ -n $sum && $(sha256_of "$SELF_BIN.tmp") == "$sum" ]] || { rm -f "$SELF_BIN.tmp"; die "n8nctl download failed its checksum — try again"; }
     chmod 755 "$SELF_BIN.tmp"
     mv -f "$SELF_BIN.tmp" "$SELF_BIN"
   elif [[ $SELF_PATH != "$SELF_BIN" ]]; then
@@ -1481,9 +1484,9 @@ install_wizard() {
     while :; do
       ask answer "Web address" "${domain:-${main:+n8n.$main}}"
       answer=$(clean_domain "$answer")
+      if ((TTY_EOF)); then DIED=1; tty_say ""; tty_say "Cancelled."; exit 1; fi
       valid_domain "$answer" && break
       tty_say "  ${C_YELLOW}That doesn't look like a web address. Example: n8n.${main:-example.com}${C_RESET}"
-      ((TTY_EOF)) && die "cancelled"
     done
     domain=$answer
 
@@ -1512,9 +1515,6 @@ install_wizard() {
         done
         memory=$((10#$memory))
       fi
-      if [[ -n $plan ]] && ((memory >= plan)); then
-        tty_say "  ${C_YELLOW}Your hosting plan allows $plan MB in total, so the server may stop n8n at this setting.${C_RESET}"
-      fi
       menu backup "Back up n8n automatically?" "$backup" \
         "daily|Every day|keeps the last $keep" \
         "weekly|Every week|keeps the last $keep" \
@@ -1536,6 +1536,11 @@ install_wizard() {
       off) tty_row "Backups" "Off" ;;
       *) tty_row "Backups" "${backup^}, last $keep kept" ;;
     esac
+    if [[ -n $plan ]] && ((plan < 1024 || memory >= plan)); then
+      tty_say ""
+      tty_say "  ${C_YELLOW}Heads-up: this hosting account is limited to $plan MB of memory.${C_RESET}"
+      tty_say "  ${C_YELLOW}n8n itself needs 600 MB or more, so the server may stop it. 1 GB or more is recommended.${C_RESET}"
+    fi
     tty_say ""
     tty_say "${C_DIM}  Everything except the data storage can be changed later (n8nctl config).${C_RESET}"
 
@@ -2005,7 +2010,7 @@ cmd_update() {
 }
 
 cmd_rollback() {
-  local restore=ask bk="" to
+  local restore=ask bk="" to a
   for a in "$@"; do
     case $a in
       --restore-data) restore=yes ;;
@@ -2392,7 +2397,7 @@ cmd_doctor() {
     if ((avail >= 2500)); then chk PASS "Disk" "$avail MB free"; elif ((avail >= 1500)); then chk WARN "Disk" "$avail MB free (2.5 GB recommended)"; else chk FAIL "Disk" "$avail MB free (2.5 GB recommended)"; fi
   fi
   if [[ $fino != - ]]; then
-    if ((fino >= 250000)); then chk PASS "Inodes" "$fino files left"; else chk FAIL "Inodes" "$fino files left (about 250,000 needed)"; fi
+    if ((fino >= 150000)); then chk PASS "Inodes" "$fino files left"; else chk FAIL "Inodes" "$fino files left (about 150,000 needed)"; fi
   fi
   lim=$(account_memory_mb)
   if [[ -n $lim ]]; then

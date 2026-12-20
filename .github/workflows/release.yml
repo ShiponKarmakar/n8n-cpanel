@@ -23,6 +23,11 @@ jobs:
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match N8NCTL_VERSION=$v"; exit 1; }
       - name: Lint
         run: shellcheck -S warning n8nctl install.sh bundle/build.sh
+      - name: Test
+        run: |
+          bash tests/unit.sh
+          python3 tests/wizard.py
+          bash tests/integration.sh
       - name: Stamp repository
         run: |
           mkdir dist

@@ -37,7 +37,8 @@ def run(answers, setup=":"):
             screen += data.decode("utf-8", "replace").replace("\r\n", "\n")
         if answers and PROMPT.search(re.sub(r"\x1b\[[0-9;]*m", "", screen[seen:])):
             seen = len(screen)
-            os.write(fd, (answers.pop(0) + "\n").encode())
+            a = answers.pop(0)
+            os.write(fd, a.encode() if a == "\x04" else (a + "\n").encode())
     else:
         os.kill(pid, 9)
         print("TIMEOUT, screen so far:\n" + screen)
@@ -62,7 +63,12 @@ def check(name, answers, want, code=0, contains="", setup=":"):
 
 check("only Enter gives the recommended setup", ["", "", ""], "n8n.webrel.site sqlite standard 512 daily")
 check("custom, by number", ["flows.webrel.site", "2", "2", "1", "2", "2", "1"], "flows.webrel.site postgres strict 1024 weekly",
-      contains="allows 1024 MB")
+      contains="limited to 1024 MB")
+check("quick setup warns on a small hosting plan", ["", "", ""], "n8n.webrel.site sqlite standard 512 daily",
+      contains="limited to 512 MB", setup="account_memory_mb() { echo 512; }")
+check("no warning when the plan is big enough", ["", "", "3"], "", code=1, contains="Backups        Daily, last 7 kept\n\n  Everything",
+      setup="account_memory_mb() { echo 4096; }")
+check("Ctrl+D never installs", ["", "", "\x04"], "", code=1, contains="Cancelled")
 check("words work too", ["", "custom", "PostgreSQL", "open", "1 GB", "off", "install"], "n8n.webrel.site postgres open 1024 off")
 check("a pasted URL is cleaned", [" https://Flows.WebRel.site/home ", "1", "1"], "flows.webrel.site sqlite standard 512 daily")
 check("bad answers are asked again", ["not a domain", "n8n.webrel.site", "9", "1", "maybe", "1"],

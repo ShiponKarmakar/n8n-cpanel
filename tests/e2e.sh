@@ -26,9 +26,30 @@ say "doctor"
 bash "$ROOT/n8nctl" doctor || true
 
 say "install (method: ${E2E_METHOD:-auto})"
-bash "$ROOT/n8nctl" install --domain n8n.example.test --proxy none --no-cron --memory 768 --method "${E2E_METHOD:-auto}" -y "${ROOT_FLAG[@]}"
+# E2E_FROM=<older n8n version> installs that first, then tests update and rollback with real database migrations
+FROM=()
+[[ -n ${E2E_FROM:-} ]] && FROM=(--version "$E2E_FROM")
+bash "$ROOT/n8nctl" install "${FROM[@]}" --domain n8n.example.test --proxy none --no-cron --memory 768 --method "${E2E_METHOD:-auto}" -y "${ROOT_FLAG[@]}"
 expect_state running
 [[ ${E2E_METHOD:-auto} == auto || $(cat "$N8NCTL_HOME"/releases/*/.method) == "$E2E_METHOD" ]]
+
+if [[ -n ${E2E_FROM:-} ]]; then
+  ver() { "$CTL" status --json | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'; }
+  say "update $E2E_FROM → stable"
+  [[ $(ver) == "$E2E_FROM" ]]
+  "$CTL" update -y
+  new=$(ver)
+  [[ $new != "$E2E_FROM" ]] || { echo "still on $E2E_FROM"; exit 1; }
+  expect_state running
+  say "rollback $new → $E2E_FROM (restores the pre-update backup)"
+  "$CTL" rollback --restore-data
+  [[ $(ver) == "$E2E_FROM" ]]
+  expect_state running
+  say "update again"
+  "$CTL" update -y
+  [[ $(ver) == "$new" ]]
+  expect_state running
+fi
 
 say "config"
 "$CTL" config set N8N_LOG_LEVEL=debug memory=1024
