@@ -43,6 +43,7 @@ ASSUME_YES=0
 QUIET=0
 JSON=0
 FORCE_NODE=""
+REPLACE_SITE=${N8NCTL_REPLACE_SITE:-0}
 NODE_EXE=""
 LOCK_HELD=0
 
@@ -695,10 +696,12 @@ ensure_domain() {
     if [[ $PROXY == htaccess && -z $DOCROOT ]]; then
       die "cPanel UAPI not found. Pass --docroot /path/to/the/domain/root or --proxy none"
     fi
+    guard_existing_site
     return 0
   fi
   js=$(uapi --output=json DomainInfo list_domains 2>/dev/null) || die "uapi DomainInfo list_domains failed"
-  owned=$(node_json '[j.result.data.main_domain].concat(j.result.data.addon_domains||[], j.result.data.sub_domains||[])' <<<"$js")
+  owned=$(node_json '[j.result.data.main_domain].concat(j.result.data.addon_domains||[], j.result.data.sub_domains||[])' <<<"$js") ||
+    die "cPanel returned an unexpected answer for the domain list"
   parked=$(node_json '(j.result.data.parked_domains||[])' <<<"$js") || true
   if grep -qxF "$d" <<<"$owned"; then
     info "$d already exists in this cPanel account"
@@ -727,7 +730,25 @@ ensure_domain() {
     [[ -n $DOCROOT ]] || die "could not read the document root of $d from cPanel"
   fi
   mkdir -p "$DOCROOT"
+  guard_existing_site
   uapi SSL start_autossl_check >/dev/null 2>&1 || true
+}
+
+# guard_existing_site — the proxy rules send every request for the domain to n8n, so a website
+# already living in that folder would disappear from the web. Never do that silently.
+guard_existing_site() {
+  local f found=""
+  [[ $PROXY == htaccess && -n $DOCROOT && -d $DOCROOT ]] || return 0
+  if [[ -f $DOCROOT/.htaccess ]] && grep -qxF "# BEGIN n8nctl:$INSTANCE" "$DOCROOT/.htaccess"; then return 0; fi
+  for f in index.php index.html index.htm wp-config.php; do
+    if [[ -e $DOCROOT/$f ]]; then found=$f; break; fi
+  done
+  [[ -n $found ]] || return 0
+  ((REPLACE_SITE)) && { warn "$DOMAIN already has a website ($found); it will be hidden behind n8n"; return 0; }
+  warn "$DOMAIN already has a website (found $found in $DOCROOT)."
+  warn "Installing n8n there takes over the whole address: visitors would get n8n instead of that site."
+  if ((TTY_OK && !ASSUME_YES)) && confirm "Replace the website at $DOMAIN with n8n?"; then return 0; fi
+  die "not installed on $DOMAIN. Use a free subdomain such as n8n.${DOMAIN#www.}, or add --replace-site if you really mean it."
 }
 
 setup_postgres_managed() {
@@ -1066,7 +1087,7 @@ is_running() {
   kill -0 "$pid" 2>/dev/null || return 1
   if [[ -r /proc/$pid/cmdline ]]; then
     # the process can vanish between the two checks
-    [[ $({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) == *n8n* ]] || return 1
+    [[ $({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) == */n8n/bin/n8n* ]] || return 1
   fi
   return 0
 }
@@ -1590,6 +1611,7 @@ cmd_install() {
       --no-start) do_start=0; shift ;;
       --no-cron) do_cron=0; shift ;;
       --allow-root) allow_root=1; shift ;;
+      --replace-site) REPLACE_SITE=1; shift ;;
       -h | --help) help_install; return 0 ;;
       *) die "unknown option for install: $1 (see: n8nctl install --help)" ;;
     esac
@@ -2448,7 +2470,7 @@ cmd_doctor() {
 }
 
 cmd_uninstall() {
-  local purge=0 no_backup=0 bk="" dest answer
+  local purge=0 no_backup=0 bk="" dest answer a
   for a in "$@"; do
     case $a in
       --purge) purge=1 ;;
@@ -2633,6 +2655,7 @@ Where
   -d, --domain NAME        domain or subdomain for n8n (subdomains are created automatically)
   -i, --instance NAME      install another n8n next to the first (default: "default")
       --docroot DIR        document root, when not on cPanel
+      --replace-site       allow a domain that already serves a website (n8n takes over the address)
       --proxy MODE         htaccess (default), apache (root include, websockets) or none
       --port N             local port (default: chosen automatically)
 

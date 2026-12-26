@@ -221,6 +221,24 @@ check "repeated proxy apply adds no blank lines" bash -c '
   "$@" proxy apply >/dev/null 2>&1; a=$(wc -l <"$0"); "$@" proxy apply >/dev/null 2>&1; "$@" proxy apply >/dev/null 2>&1
   [[ $a == "$(wc -l <"$0")" ]]' "$NEW_DOCROOT/.htaccess" "${CTL[@]}"
 
+section "a domain that already has a website is protected"
+mkdir -p "$HOME/public_html" && echo '<?php // my shop' >"$HOME/public_html/index.php"
+limited 60 "${CTL[@]}" -i site install --domain example.test -y </dev/null >"$SANDBOX/site.txt" 2>&1
+check "install on a live site is refused" bash -c '[[ $1 -ne 0 ]]' _ "$?"
+check "the reason is explained" grep -q "already has a website" "$SANDBOX/site.txt"
+check "the site got no proxy rules" bash -c '[[ ! -e $1/public_html/.htaccess ]]' _ "$HOME"
+check "no instance was created" bash -c '[[ ! -e $1/instances/site ]]' _ "$STACK"
+check "moving n8n onto a live site is refused" bash -c '! "$@" config set domain=example.test </dev/null' _ "${CTL[@]}"
+check "n8n stayed on its own domain" is "$(conf DOMAIN)" flows.example.test
+check "its proxy rules are still in place" grep -q "^# BEGIN n8nctl:default$" "$NEW_DOCROOT/.htaccess"
+check "still running" is "$(field state)" running
+limited 120 "${CTL[@]}" -i site install --domain example.test --replace-site -y </dev/null >/dev/null 2>&1
+check "--replace-site allows it" grep -q "^# BEGIN n8nctl:site$" "$HOME/public_html/.htaccess"
+check "repair does not ask again" bash -c '"$@" -i site repair </dev/null' _ "${CTL[@]}"
+limited 60 "${CTL[@]}" -i site uninstall --purge -y </dev/null >/dev/null 2>&1
+check "the site's files are untouched" grep -q "my shop" "$HOME/public_html/index.php"
+check "the proxy rules are gone after uninstall" bash -c '! grep -qs n8nctl "$1/public_html/.htaccess"' _ "$HOME"
+
 section "second instance"
 limited 120 "${CTL[@]}" -i staging install --domain staging.shop.test -y </dev/null
 check "second install exit code" is "$?" 0

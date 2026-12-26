@@ -245,6 +245,7 @@ bash bundle/build.sh --version latest --docker       # build a bundle locally
 
 ## Security notes
 
+- **Use a domain or subdomain of its own.** n8n takes over the whole web address. If the folder already holds a website, the installer stops and asks; `--replace-site` (or `N8NCTL_REPLACE_SITE=1` for `config set domain=…`) confirms it without a prompt.
 - **Create the owner account right after installing.** Until an owner exists, whoever opens the URL first can claim the instance.
 - n8n listens on `127.0.0.1` only, but on shared hosting other accounts on the same server can reach that local port directly, bypassing Apache. n8n's own login protects it; this is a property of shared hosting, not something a user-level tool can close.
 - Settings files, backups and the n8n data folder are readable only by your user (`chmod 600` / `700`). Backups contain your encryption key and database: keep copies somewhere private.
