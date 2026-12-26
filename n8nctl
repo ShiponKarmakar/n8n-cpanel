@@ -1086,8 +1086,8 @@ is_running() {
   [[ $pid =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   if [[ -r /proc/$pid/cmdline ]]; then
-    # the process can vanish between the two checks
-    [[ $({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) == */n8n/bin/n8n* ]] || return 1
+    # n8n renames its process to "n8n", so only the name can be matched; the process can vanish between the two checks
+    [[ $({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) == *n8n* ]] || return 1
   fi
   return 0
 }
